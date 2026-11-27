@@ -81,6 +81,8 @@ MAX_GUESS_AUTO_RETRY_INTERVAL = 120
 DEFAULT_GUESS_AUTO_RETRY_MAX_WAIT = 600
 MIN_GUESS_AUTO_RETRY_MAX_WAIT = 60
 MAX_GUESS_AUTO_RETRY_MAX_WAIT = 1800
+DEFAULT_GUESS_AUTO_RETRY_MAX_PENDING = 3
+GUESS_AUTO_RETRY_DUPLICATE_NOTICE_COOLDOWN = 60.0
 GATEWAY_HANDLER_PRIORITY = 10000
 QQ_TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken"
 QQ_OPENAPI_BASE = "https://api.bot.qq.com"
@@ -664,6 +666,13 @@ class OmniBotGateway(Star):
         self._guess_watch_task: asyncio.Task | None = None
         self._guess_watch_wakeup = asyncio.Event()
         self._guess_retry_tasks: set[asyncio.Task] = set()
+        # 同一用户同一方向的同一笔下注只保留一个续投任务，避免重复提示与重复请求。
+        self._guess_retry_pending: dict[
+            tuple[str, str, str, str, str, str], asyncio.Task
+        ] = {}
+        self._guess_retry_dup_notice_at: dict[
+            tuple[str, str, str, str, str, str], float
+        ] = {}
         self._recall_tasks: set[asyncio.Task] = set()
         self._recall_warnings: set[str] = set()
 
@@ -872,6 +881,14 @@ class OmniBotGateway(Star):
             MIN_GUESS_AUTO_RETRY_MAX_WAIT,
             min(value, MAX_GUESS_AUTO_RETRY_MAX_WAIT),
         )
+
+    @property
+    def guess_auto_retry_max_pending_per_user(self) -> int:
+        value = _as_int(
+            self.config.get("guess_auto_retry_max_pending_per_user"),
+            DEFAULT_GUESS_AUTO_RETRY_MAX_PENDING,
+        )
+        return max(1, min(value, 10))
 
     @property
     def forward_to_omnibot(self) -> bool:
@@ -2794,6 +2811,52 @@ class OmniBotGateway(Star):
             )
         )
 
+    @staticmethod
+    def _guess_retry_key(
+        payload: dict[str, Any],
+        side_text: str,
+        amount: str,
+        platform_key: str = "",
+    ) -> tuple[str, str, str, str, str, str]:
+        platform_key = (
+            platform_key.strip().lower()
+            or _as_str(payload.get("platform")).strip().lower()
+            or "unknown"
+        )
+        message_type = _as_str(payload.get("message_type")).strip().lower() or "private"
+        user_id = _as_str(payload.get("user_id")).strip()
+        if message_type == "group":
+            chat_scope = (
+                _as_str(payload.get("group_id")).strip()
+                or _as_str(payload.get("group_openid")).strip()
+                or user_id
+            )
+        else:
+            chat_scope = user_id
+        return (
+            platform_key,
+            message_type,
+            chat_scope,
+            user_id,
+            side_text,
+            amount,
+        )
+
+    def _guess_retry_has_pending(
+        self, key: tuple[str, str, str, str, str, str]
+    ) -> bool:
+        task = self._guess_retry_pending.get(key)
+        return task is not None and not task.done()
+
+    def _guess_retry_pending_for_user(self, user_id: str) -> int:
+        if not user_id:
+            return 0
+        return sum(
+            1
+            for key, task in self._guess_retry_pending.items()
+            if not task.done() and key[3] == user_id
+        )
+
     async def _maybe_schedule_guess_retry(
         self,
         event: AstrMessageEvent,
@@ -2819,20 +2882,76 @@ class OmniBotGateway(Star):
         side_text, amount = bet
         is_group = payload.get("message_type", "") == "group"
         user_id = _as_str(payload.get("user_id")).strip()
+        try:
+            event_platform = _as_str(event.get_platform_name()).strip().lower()
+        except Exception:  # noqa: BLE001
+            event_platform = ""
+        retry_key = self._guess_retry_key(
+            payload,
+            side_text,
+            amount,
+            platform_key=event_platform,
+        )
+
+        if self._guess_retry_has_pending(retry_key):
+            # 同一笔下注已经在等待下一期：不再创建任务，也不再重复刷屏。
+            now = time.monotonic()
+            last_notice = self._guess_retry_dup_notice_at.get(retry_key, 0.0)
+            if now - last_notice >= GUESS_AUTO_RETRY_DUPLICATE_NOTICE_COOLDOWN:
+                self._guess_retry_dup_notice_at[retry_key] = now
+                try:
+                    await self._send_reply(
+                        event,
+                        (
+                            "⏳ [猜大小自动续投]\n"
+                            f"下注：{side_text} {amount} 魔力\n"
+                            "该笔下注已在等待下一期，请勿重复发送。"
+                        ),
+                        is_group,
+                        user_id,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    self.logger.warning("猜大小续投重复提示发送失败：%s", exc)
+            self.logger.info(
+                "猜大小续投已存在，忽略重复登记：user=%s side=%s amount=%s",
+                user_id or "-",
+                side_text,
+                amount,
+            )
+            return True
+
+        max_pending = self.guess_auto_retry_max_pending_per_user
+        if self._guess_retry_pending_for_user(user_id) >= max_pending:
+            try:
+                await self._send_reply(
+                    event,
+                    (
+                        "⚠️ [猜大小自动续投]\n"
+                        f"你已有 {max_pending} 笔下注在等待下一期，本次未登记。\n"
+                        "请等待已有预约完成后再发送。"
+                    ),
+                    is_group,
+                    user_id,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self.logger.warning("猜大小续投上限提示发送失败：%s", exc)
+            self.logger.info(
+                "猜大小续投达到单用户上限：user=%s limit=%s",
+                user_id or "-",
+                max_pending,
+            )
+            return True
+
         notice = (
             "⏳ [猜大小自动续投]\n"
             "────────────────\n"
             "本期已经封盘，已为你预约下一期。\n"
             f"下注：{side_text} {amount} 魔力\n"
-            "下一期开盘后会自动提交，无需再次发送。\n"
+            "下一期开盘后会自动提交，请勿重复发送。\n"
             "────────────────\n"
             "当前这一注尚未扣款，成功后会返回下注结果。"
         )
-        try:
-            await self._send_reply(event, notice, is_group, user_id)
-        except Exception as exc:  # noqa: BLE001
-            self.logger.warning("猜大小自动续投提示发送失败：%s", exc)
-
+        # 先登记任务再发提示，避免提示发送期间又收到同一条指令导致重复登记。
         task = asyncio.create_task(
             self._run_guess_retry_loop(
                 session=session,
@@ -2846,6 +2965,19 @@ class OmniBotGateway(Star):
         )
         self._guess_retry_tasks.add(task)
         task.add_done_callback(self._guess_retry_tasks.discard)
+        self._guess_retry_pending[retry_key] = task
+        self._guess_retry_dup_notice_at.pop(retry_key, None)
+
+        def _cleanup(done: asyncio.Task) -> None:
+            if self._guess_retry_pending.get(retry_key) is done:
+                self._guess_retry_pending.pop(retry_key, None)
+                self._guess_retry_dup_notice_at.pop(retry_key, None)
+
+        task.add_done_callback(_cleanup)
+        try:
+            await self._send_reply(event, notice, is_group, user_id)
+        except Exception as exc:  # noqa: BLE001
+            self.logger.warning("猜大小自动续投提示发送失败：%s", exc)
         self.logger.info(
             "猜大小封盘，已登记自动续投：user=%s side=%s amount=%s wait=%ss",
             user_id or "-",
@@ -2978,6 +3110,8 @@ class OmniBotGateway(Star):
     async def _stop_guess_retry_tasks(self) -> None:
         tasks = list(self._guess_retry_tasks)
         self._guess_retry_tasks.clear()
+        self._guess_retry_pending.clear()
+        self._guess_retry_dup_notice_at.clear()
         for task in tasks:
             if not task.done():
                 task.cancel()

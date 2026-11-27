@@ -166,6 +166,7 @@ astrbot_plugin_omnibot/
 | `guess_auto_retry_enabled` | `true` | 猜大小遇到封盘时自动续投下一期，无需用户重发 |
 | `guess_auto_retry_interval_seconds` | `15` | 等待下一期开盘期间的重试间隔，最小 5 秒 |
 | `guess_auto_retry_max_wait_seconds` | `600` | 自动续投最长等待时间，超时后提示用户重新发送 |
+| `guess_auto_retry_max_pending_per_user` | `3` | 单用户同时等待下一期的下注笔数上限，相同方向金额自动去重 |
 | `omnibot_site_url` | `http://127.0.0.1:8004` | NexusPHP 根地址，不带结尾 `/` |
 | `qq_bot_secret` | 空 | 必须与 OmniBot 的「QQ 安全密钥」一致 |
 | `gateway_host` | `127.0.0.1` | 回调监听地址；跨内网容器时按需调整 |
@@ -214,6 +215,9 @@ astrbot_plugin_omnibot/
 “本期已经封盘，请等待下一期”。插件默认把这次下注登记为 **自动续投**：
 
 - 群里只提示“已预约下一期”，不再发送失败提示。
+- 相同用户、相同群、相同方向和金额的重复发送会命中去重，不会重复登记，也不会重复
+  刷“已预约下一期”的完整提示（最多每 60 秒回一条简短提醒）；单用户同时最多保留
+  `guess_auto_retry_max_pending_per_user`（默认 3）笔待续投下注。
 - 插件每隔 `guess_auto_retry_interval_seconds`（默认 15 秒）在本地重新提交同一笔
   下注，直到下一期开盘成功或达到 `guess_auto_retry_max_wait_seconds`（默认 600 秒）。
 - 续投成功后才扣款，并照常返回 OmniBot 的下注成功结果、登记开奖通知。

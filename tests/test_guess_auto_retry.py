@@ -48,6 +48,8 @@ def make_plugin(**config) -> object:
     plugin.config = defaults
     plugin.logger = FakeLogger()
     plugin._guess_retry_tasks = set()
+    plugin._guess_retry_pending = {}
+    plugin._guess_retry_dup_notice_at = {}
     return plugin
 
 
@@ -141,6 +143,138 @@ class GuessAutoRetryTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(handled)
         plugin._send_reply.assert_not_awaited()
         self.assertEqual(set(), plugin._guess_retry_tasks)
+
+    async def test_duplicate_same_bet_only_schedules_once(self) -> None:
+        plugin = make_plugin()
+        sent: list[str] = []
+        started = asyncio.Event()
+
+        async def fake_send_reply(event, reply_text, is_group, user_id):
+            sent.append(reply_text)
+
+        async def fake_loop(**kwargs):
+            started.set()
+            await asyncio.sleep(3600)
+
+        plugin._send_reply = fake_send_reply
+        plugin._run_guess_retry_loop = fake_loop
+        payload = {
+            "platform": "aiocqhttp",
+            "message_type": "group",
+            "group_id": "88888",
+            "user_id": 10001,
+            "raw_message": "/guess 大 100",
+        }
+
+        for _ in range(3):
+            handled = await plugin._maybe_schedule_guess_retry(
+                SimpleNamespace(session=object()),
+                payload,
+                "本期已经封盘，请等待下一期。",
+            )
+            self.assertTrue(handled)
+            await asyncio.wait_for(started.wait(), timeout=1)
+
+        self.assertIn("已为你预约下一期", sent[0])
+        self.assertEqual(
+            1,
+            sum("已为你预约下一期" in item for item in sent),
+        )
+        self.assertLessEqual(len(sent), 2)
+        self.assertEqual(1, len(plugin._guess_retry_pending))
+
+    async def test_different_amount_gets_separate_retry(self) -> None:
+        plugin = make_plugin()
+        sent: list[str] = []
+
+        async def fake_send_reply(event, reply_text, is_group, user_id):
+            sent.append(reply_text)
+
+        async def fake_loop(**kwargs):
+            await asyncio.sleep(3600)
+
+        plugin._send_reply = fake_send_reply
+        plugin._run_guess_retry_loop = fake_loop
+        base = {
+            "platform": "aiocqhttp",
+            "message_type": "group",
+            "group_id": "88888",
+            "user_id": 10001,
+        }
+
+        for amount in ("100", "200"):
+            await plugin._maybe_schedule_guess_retry(
+                SimpleNamespace(session=object()),
+                dict(base, raw_message=f"/guess 大 {amount}"),
+                "本期已经封盘，请等待下一期。",
+            )
+
+        self.assertEqual(2, len(sent))
+        self.assertEqual(2, len(plugin._guess_retry_pending))
+
+    async def test_pending_limit_per_user(self) -> None:
+        plugin = make_plugin(guess_auto_retry_max_pending_per_user=1)
+        sent: list[str] = []
+
+        async def fake_send_reply(event, reply_text, is_group, user_id):
+            sent.append(reply_text)
+
+        async def fake_loop(**kwargs):
+            await asyncio.sleep(3600)
+
+        plugin._send_reply = fake_send_reply
+        plugin._run_guess_retry_loop = fake_loop
+        base = {
+            "platform": "aiocqhttp",
+            "message_type": "group",
+            "group_id": "88888",
+            "user_id": 10001,
+        }
+
+        for amount in ("100", "200"):
+            self.assertTrue(
+                await plugin._maybe_schedule_guess_retry(
+                    SimpleNamespace(session=object()),
+                    dict(base, raw_message=f"/guess 大 {amount}"),
+                    "本期已经封盘，请等待下一期。",
+                )
+            )
+
+        self.assertEqual(2, len(sent))
+        self.assertIn("本次未登记", sent[1])
+        self.assertEqual(1, len(plugin._guess_retry_pending))
+
+    async def test_retry_key_cleared_after_task_finishes(self) -> None:
+        plugin = make_plugin()
+        sent: list[str] = []
+
+        async def fake_send_reply(event, reply_text, is_group, user_id):
+            sent.append(reply_text)
+
+        async def fake_loop(**kwargs):
+            return None
+
+        plugin._send_reply = fake_send_reply
+        plugin._run_guess_retry_loop = fake_loop
+        payload = {
+            "platform": "aiocqhttp",
+            "message_type": "group",
+            "group_id": "88888",
+            "user_id": 10001,
+            "raw_message": "/guess 大 100",
+        }
+
+        for _ in range(2):
+            await plugin._maybe_schedule_guess_retry(
+                SimpleNamespace(session=object()),
+                payload,
+                "本期已经封盘，请等待下一期。",
+            )
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+
+        self.assertEqual(2, len(sent))
+        self.assertEqual({}, plugin._guess_retry_pending)
 
     async def test_disabled_auto_retry_does_not_intercept(self) -> None:
         plugin = make_plugin(guess_auto_retry_enabled=False)

@@ -47,6 +47,12 @@
     "default": 600,
     "hint": "超过该时间仍未成功提交则停止自动续投并提示用户重新发送。最小 60 秒，最大 1800 秒。"
   },
+  "guess_auto_retry_max_pending_per_user": {
+    "description": "猜大小续投单用户上限",
+    "type": "int",
+    "default": 3,
+    "hint": "同一用户同时等待下一期的下注笔数上限，超过后不再登记并提示用户。相同方向、相同金额的重复发送会自动去重，不会重复提示。最小 1，最大 10。"
+  },
   "omnibot_site_url": {
     "description": "OmniBot 站点地址",
     "type": "string",
