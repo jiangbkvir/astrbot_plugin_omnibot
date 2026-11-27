@@ -196,7 +196,7 @@
     "description": "启用日限指令本地阻断",
     "type": "bool",
     "default": true,
-    "hint": "开启后，OmniBot 返回“今天已经签到过了”等日限提示时，插件会按用户和指令记录；当天同一用户再次发送同一指令时直接在插件端回放提示，不再请求 OmniBot。`/fl` 按参与码区分，多个固定抽奖活动互不阻塞。记录按 Asia/Shanghai 自然日失效。"
+    "hint": "开启后，OmniBot 返回“今天已经签到过了”等日限提示时，插件会按用户和指令记录；当天同一用户再次发送同一指令时直接在插件端回放提示，不再请求 OmniBot。`/fl`、`/固定抽奖` 不参与本地过滤，始终交给 OmniBot 按参与码判定，避免不同活动互相误伤。记录按 Asia/Shanghai 自然日失效。"
   },
   "limit_filter_patterns": {
     "description": "日限提示过滤池",

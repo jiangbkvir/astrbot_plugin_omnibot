@@ -147,6 +147,33 @@ class LimitFilterStoreTest(unittest.TestCase):
             )
         )
 
+    def test_drop_commands_removes_argument_scopes_only_for_target(self) -> None:
+        for command in ("/fl", "/fl pc7pbx33", "/sign"):
+            self.store.record_hit(
+                platform="aiocqhttp",
+                user_id="10001",
+                nickname="张三",
+                command=command,
+                pattern="您今天已经签到过了",
+                reply="已经参与过了",
+            )
+
+        self.assertEqual(2, self.store.drop_commands({"/fl"}))
+        self.assertIsNone(
+            self.store.find_block(
+                platform="aiocqhttp",
+                user_id="10001",
+                command="/fl pc7pbx33",
+            )
+        )
+        self.assertIsNotNone(
+            self.store.find_block(
+                platform="aiocqhttp",
+                user_id="10001",
+                command="/sign",
+            )
+        )
+
     def test_expired_natural_day_record_is_removed(self) -> None:
         self.store.record_hit(
             platform="aiocqhttp",
@@ -555,27 +582,20 @@ class LimitFilterGatewayTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(event.stopped)
         plugin._enqueue_forward.assert_called_once()
 
-    def test_fl_limit_scope_includes_participation_code(self) -> None:
-        self.assertEqual(
-            "/fl pc7pbx33",
-            OMNIBOT.OmniBotGateway._limit_filter_scope("/fl PC7PBX33"),
-        )
-        self.assertEqual(
-            "/fl pc7pbx33",
-            OMNIBOT.OmniBotGateway._limit_filter_scope(
-                "/固定抽奖 PC7PBX33"
-            ),
-        )
-        self.assertEqual(
-            "/fl",
-            OMNIBOT.OmniBotGateway._limit_filter_scope("/fl"),
-        )
+    def test_fl_is_never_locally_filtered(self) -> None:
+        # 固定抽奖可能有多个活动，参与状态必须由站点按参与码判定，
+        # 插件不能把 /fl 的回复缓存后跨活动回放。
+        for message in ("/fl PC7PBX33", "/固定抽奖 PC7PBX33", "/fl"):
+            self.assertEqual(
+                "",
+                OMNIBOT.OmniBotGateway._limit_filter_scope(message),
+            )
         self.assertEqual(
             "/sign",
             OMNIBOT.OmniBotGateway._limit_filter_scope("/sign"),
         )
 
-    async def test_fl_block_is_scoped_per_campaign(self) -> None:
+    async def test_stale_fl_record_never_blocks_any_campaign(self) -> None:
         plugin = self.make_plugin()
         plugin._limit_filter_store.record_hit(
             platform="aiocqhttp",
@@ -586,53 +606,24 @@ class LimitFilterGatewayTest(unittest.IsolatedAsyncioTestCase):
             reply="ℹ️ 你已在参与名单中，无需重复参与。",
         )
 
-        blocked = plugin._limit_block_for_event(
-            FakeEvent(message="/fl PC7PBX33"),
-            "10001",
-        )
-        self.assertIsNotNone(blocked)
-        self.assertEqual("/fl pc7pbx33", blocked[0])
-
-        self.assertIsNone(
-            plugin._limit_block_for_event(
-                FakeEvent(message="/fl ZZZZZZZZ"),
-                "10001",
+        for message in ("/fl PC7PBX33", "/fl BYHC946Y", "/fl"):
+            self.assertIsNone(
+                plugin._limit_block_for_event(
+                    FakeEvent(message=message),
+                    "10001",
+                )
             )
-        )
 
-    async def test_fl_success_clears_only_same_campaign(self) -> None:
+    async def test_fl_reply_is_never_cached(self) -> None:
         plugin = self.make_plugin()
-        store = plugin._limit_filter_store
-        for code in ("pc7pbx33", "zzzzzzzz"):
-            store.record_hit(
-                platform="aiocqhttp",
-                user_id="10001",
-                nickname="张三",
-                command=f"/fl {code}",
-                pattern="你已在参与名单中",
-                reply="ℹ️ 你已在参与名单中，无需重复参与。",
-            )
 
         plugin._observe_limit_reply(
-            FakeEvent(message="/fl PC7PBX33"),
+            FakeEvent(message="/fl BYHC946Y"),
             {"user_id": "10001"},
-            "✅ 参与成功",
+            "ℹ️ 你已在参与名单中，无需重复参与。",
         )
 
-        self.assertIsNone(
-            store.find_block(
-                platform="aiocqhttp",
-                user_id="10001",
-                command="/fl pc7pbx33",
-            )
-        )
-        self.assertIsNotNone(
-            store.find_block(
-                platform="aiocqhttp",
-                user_id="10001",
-                command="/fl zzzzzzzz",
-            )
-        )
+        self.assertEqual([], plugin._limit_filter_store.to_state()["records"])
 
     async def test_fl_dedupe_treats_code_case_insensitively(self) -> None:
         plugin = self.make_plugin()
@@ -645,6 +636,34 @@ class LimitFilterGatewayTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(
             plugin._should_drop_duplicate(second, second.message_str)
         )
+
+    async def test_joined_campaign_does_not_block_another_campaign(self) -> None:
+        plugin = self.make_plugin()
+        plugin.config["dedupe_enabled"] = False
+        payload = {
+            "message_type": "group",
+            "group_id": "123456",
+            "user_id": "10001",
+        }
+
+        plugin._post_to_omnibot = AsyncMock(
+            return_value=("ℹ️ 你已在参与名单中，无需重复参与。", {})
+        )
+        joined = FakeEvent(message="/fl PC7PBX33")
+        await plugin._process_forward_item(joined, payload)
+        self.assertEqual(1, plugin._post_to_omnibot.await_count)
+        self.assertEqual([], plugin._limit_filter_store.to_state()["records"])
+
+        plugin._post_to_omnibot = AsyncMock(
+            return_value=("✅ 参与成功，祝你好运！", {})
+        )
+        plugin._send_reply.reset_mock()
+        other = FakeEvent(message="/fl BYHC946Y")
+        await plugin._process_forward_item(other, payload)
+
+        self.assertEqual(1, plugin._post_to_omnibot.await_count)
+        plugin._send_reply.assert_awaited_once()
+        self.assertEqual("✅ 参与成功，祝你好运！", plugin._send_reply.await_args.args[1])
 
 
 if __name__ == "__main__":

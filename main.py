@@ -154,8 +154,9 @@ _TRANSFER_CQ_RE = re.compile(
 _COOLDOWN_COMMANDS = frozenset({"/sign", "/guess", "/transfer"})
 # 参数不同代表不同操作，去重键必须带上参数，避免误拦。
 _ARG_SENSITIVE_COMMANDS = frozenset({"/bind", "/unbind", "/fl", "/help", "/me", "/pool"})
-# 固定抽奖可同时存在多个活动，过滤池必须按参与码区分，不能只按 /fl 拦截。
-_LIMIT_ARG_SCOPED_COMMANDS = frozenset({"/fl"})
+# 固定抽奖的参与状态由站点按参与码判定，插件不做本地缓存拦截，
+# 避免旧记录或作用域解析异常导致不同活动互相误伤。
+_LIMIT_FILTER_SKIP_COMMANDS = frozenset({"/fl"})
 _LIMIT_COMMAND_ALIASES = {"/固定抽奖": "/fl"}
 _CASE_INSENSITIVE_ARG_COMMANDS = frozenset({"/fl"})
 # 抽奖、发红包、抢红包允许连点，完全跳过本地去重。
@@ -971,6 +972,12 @@ class OmniBotGateway(Star):
                 patterns=self.limit_filter_patterns,
                 similarity=self.limit_filter_similarity,
             )
+            dropped = store.drop_commands(_LIMIT_FILTER_SKIP_COMMANDS)
+            if dropped:
+                self.logger.info(
+                    "已清理 %s 条 /fl 过滤池旧记录（固定抽奖改为站点按参与码判定）",
+                    dropped,
+                )
             self._limit_filter_store = store
         return store
 
@@ -1112,18 +1119,11 @@ class OmniBotGateway(Star):
 
     @staticmethod
     def _limit_filter_scope(message: Any) -> str:
-        """返回过滤池作用域；/fl 附带参与码，避免不同活动互相误伤。"""
-        command, args = split_command(message)
+        """返回过滤池作用域；/fl 不参与本地过滤，始终交给站点判定。"""
+        command, _args = split_command(message)
         command = _LIMIT_COMMAND_ALIASES.get(command, command)
-        if not command:
+        if not command or command in _LIMIT_FILTER_SKIP_COMMANDS:
             return ""
-        if command in _LIMIT_ARG_SCOPED_COMMANDS and args:
-            scoped_args = (
-                args.lower()
-                if command in _CASE_INSENSITIVE_ARG_COMMANDS
-                else args
-            )
-            return f"{command} {scoped_args}"
         return command
 
     def _observe_limit_reply(

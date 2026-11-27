@@ -360,6 +360,29 @@ class LimitFilterStore:
             self.save()
         return len(targets)
 
+    def drop_commands(self, commands: set[str] | tuple[str, ...]) -> int:
+        """删除指定指令及其参数作用域的记录，用于清理已废弃的拦截规则。"""
+        needles = {
+            str(command or "").strip().lower()
+            for command in commands
+            if str(command or "").strip()
+        }
+        if not needles:
+            return 0
+        targets = []
+        for key, record in self._records.items():
+            command = str(record.get("command") or "").strip().lower()
+            if any(
+                command == needle or command.startswith(f"{needle} ")
+                for needle in needles
+            ):
+                targets.append(key)
+        for key in targets:
+            self._records.pop(key, None)
+        if targets:
+            self.save()
+        return len(targets)
+
     def clear(self) -> int:
         count = len(self._records)
         self._records.clear()
