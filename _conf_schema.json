@@ -154,13 +154,19 @@
     "description": "自动撤回插件消息",
     "type": "bool",
     "default": true,
-    "hint": "仅撤回本插件刚刚发出的消息，不会撤回用户消息或其他插件消息。OneBot（NapCat、LLOneBot、Lagrange）会按发送接口返回的真实 message_id 调用 delete_msg；QQ 官方机器人会调用群聊/C2C 撤回接口。"
+    "hint": "撤回本插件刚刚发出的消息；是否同时撤回用户指令消息由 auto_recall_user_message 控制。OneBot（NapCat、LLOneBot、Lagrange）会按发送接口返回的真实 message_id 调用 delete_msg；QQ 官方机器人会调用群聊/C2C 撤回接口。"
   },
   "auto_recall_delay_seconds": {
     "description": "自动撤回延迟（秒）",
     "type": "int",
     "default": 15,
     "hint": "发送成功后等待多少秒再撤回，默认 15 秒，可设置 5 到 120 秒。平台不支持撤回或接口失败时只记录一次警告，不影响消息发送。"
+  },
+  "auto_recall_user_message": {
+    "description": "同时撤回用户指令消息",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，群聊中机器人回复成功发送并完成自动撤回时，把触发这次回复的用户指令消息一起撤回。仅群聊生效，私聊无法撤回对方消息。OneBot 需要机器人具备群管理权限；QQ 官方群聊需要机器人为管理员，且只能撤回 2 分钟内的普通群成员消息。撤回失败只记录一次警告。"
   },
   "reply_markdown_enabled": {
     "description": "把 OmniBot 回复解析为 Markdown",

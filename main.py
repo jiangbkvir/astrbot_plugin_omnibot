@@ -701,6 +701,10 @@ class OmniBotGateway(Star):
         return max(MIN_AUTO_RECALL_DELAY, min(value, MAX_AUTO_RECALL_DELAY))
 
     @property
+    def auto_recall_user_message(self) -> bool:
+        return _as_bool(self.config.get("auto_recall_user_message"), True)
+
+    @property
     def reply_markdown_enabled(self) -> bool:
         return _as_bool(self.config.get("reply_markdown_enabled"), True)
 
@@ -1212,6 +1216,23 @@ class OmniBotGateway(Star):
             scene = "c2c"
         return RecallTarget(name, message_id, session_id, scene, bot)
 
+    def _user_recall_target_for_event(
+        self,
+        event: AstrMessageEvent,
+    ) -> RecallTarget | None:
+        """构造触发本次回复的用户指令消息撤回目标。"""
+        if not self.auto_recall_user_message:
+            return None
+        message_id = _as_str(
+            getattr(event.message_obj, "message_id", "")
+        ).strip()
+        if not message_id:
+            return None
+        target = self._recall_target_for_event(event, message_id)
+        if target is None or target.scene != "group":
+            return None
+        return target
+
     @staticmethod
     def _platform_message_cache_id(platform: Any, session_id: str) -> str:
         cache = getattr(platform, "_session_last_message_id", None)
@@ -1247,8 +1268,11 @@ class OmniBotGateway(Star):
             # The platform adapter's send() only forwards to OneBot and then
             # calls this base method for bookkeeping; we already sent it above.
             await AstrMessageEvent.send(event, chain)
-            self._schedule_message_recall(
-                self._recall_target_for_event(event, message_id)
+            self._schedule_recall_targets(
+                [
+                    self._recall_target_for_event(event, message_id),
+                    self._user_recall_target_for_event(event),
+                ]
             )
             return True, message_id
 
@@ -1262,8 +1286,11 @@ class OmniBotGateway(Star):
             finally:
                 event.send_buffer = None
             message_id = self._extract_message_id(ret)
-            self._schedule_message_recall(
-                self._recall_target_for_event(event, message_id)
+            self._schedule_recall_targets(
+                [
+                    self._recall_target_for_event(event, message_id),
+                    self._user_recall_target_for_event(event),
+                ]
             )
             return True, message_id
 
@@ -1316,17 +1343,31 @@ class OmniBotGateway(Star):
         return True, message_id
 
     def _schedule_message_recall(self, target: RecallTarget | None) -> None:
-        if not self.auto_recall_enabled or target is None:
+        self._schedule_recall_targets([target])
+
+    def _schedule_recall_targets(
+        self,
+        targets: list[RecallTarget | None],
+    ) -> None:
+        if not self.auto_recall_enabled:
             return
-        if not target.message_id or not target.session_id:
-            return
-        if target.platform_name not in (
-            ONEBOT_PLATFORM_NAMES | QQ_OFFICIAL_PLATFORM_NAMES
-        ):
+        valid_targets = [
+            target
+            for target in targets
+            if target is not None
+            and target.message_id
+            and target.session_id
+            and target.platform_name
+            in (ONEBOT_PLATFORM_NAMES | QQ_OFFICIAL_PLATFORM_NAMES)
+        ]
+        if not valid_targets:
             return
         try:
             task = asyncio.create_task(
-                self._recall_after_delay(target, self.auto_recall_delay_seconds),
+                self._recall_after_delay(
+                    valid_targets,
+                    self.auto_recall_delay_seconds,
+                ),
                 name="omnibot-auto-recall",
             )
         except RuntimeError:
@@ -1336,27 +1377,28 @@ class OmniBotGateway(Star):
 
     async def _recall_after_delay(
         self,
-        target: RecallTarget,
+        targets: list[RecallTarget],
         delay_seconds: float,
     ) -> None:
         await asyncio.sleep(max(0, delay_seconds))
-        try:
-            recalled = await self._recall_message(target)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            recalled = False
-            self._warn_recall_once(
-                target,
-                f"撤回失败：{type(exc).__name__}: {exc}",
-            )
-        if recalled:
-            self.logger.info(
-                "[自动撤回] 已撤回消息：platform=%s scene=%s message_id=%s",
-                target.platform_name,
-                target.scene,
-                target.message_id,
-            )
+        for target in targets:
+            try:
+                recalled = await self._recall_message(target)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                recalled = False
+                self._warn_recall_once(
+                    target,
+                    f"撤回失败：{type(exc).__name__}: {exc}",
+                )
+            if recalled:
+                self.logger.info(
+                    "[自动撤回] 已撤回消息：platform=%s scene=%s message_id=%s",
+                    target.platform_name,
+                    target.scene,
+                    target.message_id,
+                )
 
     def _warn_recall_once(self, target: RecallTarget, message: str) -> None:
         key = f"{target.platform_name}:{target.scene}"

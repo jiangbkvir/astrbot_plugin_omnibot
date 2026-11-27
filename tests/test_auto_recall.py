@@ -4,7 +4,9 @@ import asyncio
 import importlib.util
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, patch
 
 
 PLUGIN_MAIN = Path(__file__).resolve().parents[1] / "main.py"
@@ -107,6 +109,57 @@ class FakeOfficialApi:
 class FakeOfficialBot:
     def __init__(self) -> None:
         self.api = FakeOfficialApi()
+
+
+class FakeOneBotEvent:
+    def __init__(self, message_id: str, group_id: str = "1130256473") -> None:
+        self.message_obj = SimpleNamespace(
+            message_id=message_id,
+            group_id=group_id,
+            raw_message={"post_type": "message", "self_id": 999},
+        )
+        self.bot = FakeOneBotBot()
+        self._group_id = group_id
+
+    def get_platform_name(self) -> str:
+        return "aiocqhttp"
+
+    def get_group_id(self) -> str:
+        return self._group_id
+
+    def get_sender_id(self) -> str:
+        return "123456"
+
+    def get_self_id(self) -> str:
+        return "999"
+
+
+class FakeOfficialEvent:
+    def __init__(
+        self,
+        message_id: str,
+        group_openid: str = "GROUP_OPENID",
+        reply_id: str = "BOT_MSG",
+    ) -> None:
+        self.message_obj = SimpleNamespace(
+            message_id=message_id,
+            raw_message=SimpleNamespace(group_openid=group_openid),
+        )
+        self.bot = FakeOfficialBot()
+        self._reply_id = reply_id
+        self.send_buffer = None
+
+    def get_platform_name(self) -> str:
+        return "qq_official"
+
+    def get_group_id(self) -> str:
+        return ""
+
+    def get_sender_id(self) -> str:
+        return "USER_OPENID"
+
+    async def _post_send(self):
+        return {"id": self._reply_id}
 
 
 class AutoRecallTest(unittest.IsolatedAsyncioTestCase):
@@ -279,6 +332,130 @@ class AutoRecallTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             15,
             self.make_plugin().auto_recall_delay_seconds,
+        )
+
+    async def test_user_message_recall_is_enabled_by_default(self):
+        self.assertTrue(self.make_plugin().auto_recall_user_message)
+
+    async def test_onebot_group_schedules_user_message_recall(self):
+        plugin = self.make_plugin(auto_recall_user_message=True)
+        plugin._recall_after_delay = AsyncMock()
+        event = FakeOneBotEvent("5005")
+        chain = OMNIBOT.MessageChain([OMNIBOT.Comp.Plain(text="回复")])
+
+        with patch.object(
+            OMNIBOT.AstrMessageEvent,
+            "send",
+            new=AsyncMock(),
+        ):
+            sent, message_id = await plugin._send_event_chain(event, chain)
+        await asyncio.sleep(0)
+
+        self.assertTrue(sent)
+        self.assertEqual("1001", message_id)
+        plugin._recall_after_delay.assert_awaited_once()
+        targets, delay = plugin._recall_after_delay.await_args.args
+        self.assertEqual(["1001", "5005"], [target.message_id for target in targets])
+        self.assertEqual("group", targets[1].scene)
+        self.assertEqual(15, delay)
+
+    async def test_onebot_group_skips_user_recall_when_disabled(self):
+        plugin = self.make_plugin(auto_recall_user_message=False)
+        plugin._recall_after_delay = AsyncMock()
+        event = FakeOneBotEvent("5005")
+        chain = OMNIBOT.MessageChain([OMNIBOT.Comp.Plain(text="回复")])
+
+        with patch.object(
+            OMNIBOT.AstrMessageEvent,
+            "send",
+            new=AsyncMock(),
+        ):
+            await plugin._send_event_chain(event, chain)
+        await asyncio.sleep(0)
+
+        targets, _ = plugin._recall_after_delay.await_args.args
+        self.assertEqual(["1001"], [target.message_id for target in targets])
+
+    async def test_onebot_private_skips_user_recall(self):
+        plugin = self.make_plugin(auto_recall_user_message=True)
+        plugin._recall_after_delay = AsyncMock()
+        event = FakeOneBotEvent("5005", group_id="")
+        chain = OMNIBOT.MessageChain([OMNIBOT.Comp.Plain(text="回复")])
+
+        with patch.object(
+            OMNIBOT.AstrMessageEvent,
+            "send",
+            new=AsyncMock(),
+        ):
+            await plugin._send_event_chain(event, chain)
+        await asyncio.sleep(0)
+
+        targets, _ = plugin._recall_after_delay.await_args.args
+        self.assertEqual(["1002"], [target.message_id for target in targets])
+
+    async def test_qq_official_group_schedules_user_message_recall(self):
+        plugin = self.make_plugin(auto_recall_user_message=True)
+        plugin._recall_after_delay = AsyncMock()
+        event = FakeOfficialEvent("USER_MSG")
+        chain = OMNIBOT.MessageChain([OMNIBOT.Comp.Plain(text="回复")])
+
+        sent, message_id = await plugin._send_event_chain(event, chain)
+        await asyncio.sleep(0)
+
+        self.assertTrue(sent)
+        self.assertEqual("BOT_MSG", message_id)
+        targets, _ = plugin._recall_after_delay.await_args.args
+        self.assertEqual(
+            ["BOT_MSG", "USER_MSG"],
+            [target.message_id for target in targets],
+        )
+
+    async def test_qq_official_private_skips_user_recall(self):
+        plugin = self.make_plugin(auto_recall_user_message=True)
+        plugin._recall_after_delay = AsyncMock()
+        event = FakeOfficialEvent("USER_MSG", group_openid="")
+        chain = OMNIBOT.MessageChain([OMNIBOT.Comp.Plain(text="回复")])
+
+        await plugin._send_event_chain(event, chain)
+        await asyncio.sleep(0)
+
+        targets, _ = plugin._recall_after_delay.await_args.args
+        self.assertEqual(["BOT_MSG"], [target.message_id for target in targets])
+
+    async def test_recall_after_delay_continues_after_one_failure(self):
+        plugin = self.make_plugin()
+        bot = FakeOneBotBot()
+        first = OMNIBOT.RecallTarget(
+            "aiocqhttp",
+            "1001",
+            "1130256473",
+            "group",
+            bot,
+        )
+        second = OMNIBOT.RecallTarget(
+            "aiocqhttp",
+            "5005",
+            "1130256473",
+            "group",
+            bot,
+        )
+        calls: list[str] = []
+
+        async def fake_recall(target):
+            calls.append(target.message_id)
+            if target.message_id == "1001":
+                raise RuntimeError("boom")
+            return True
+
+        plugin._recall_message = fake_recall
+        await plugin._recall_after_delay([first, second], 0)
+
+        self.assertEqual(["1001", "5005"], calls)
+        self.assertTrue(
+            any("撤回失败" in message for _, message in plugin.logger.messages)
+        )
+        self.assertTrue(
+            any("已撤回消息" in message for _, message in plugin.logger.messages)
         )
 
 

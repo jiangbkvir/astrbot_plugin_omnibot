@@ -37,8 +37,14 @@
 QQ 官方机器人群聊回复会引用触发消息，并在正文前显示发送人昵称；官方平台
 不支持普通用户的真实 At 组件，因此昵称前缀用于补充识别。
 OneBot（NapCat、LLOneBot、Lagrange）使用发送接口返回的真实 `message_id` 调用
-`delete_msg`；QQ 官方机器人使用群聊/C2C 撤回接口。只处理本插件刚发出的消息，
-不会撤回用户消息或其他插件消息。
+`delete_msg`；QQ 官方机器人使用群聊/C2C 撤回接口。默认会撤回本插件刚发出的消息，
+并同时撤回触发这次回复的用户指令消息；可用 `auto_recall_user_message` 关闭。
+
+`auto_recall_user_message` 默认开启：群聊中机器人回复成功发送时，会把触发这次
+回复的用户指令消息加入撤回队列，并在同一延时后一起撤回。私聊不生效：
+平台无法撤回对方发送的消息。OneBot 需要机器人具备群管理权限；QQ 官方群聊需要
+机器人为管理员，且只能撤回 2 分钟内的普通群成员消息，超出窗口或权限不足时
+只记录一次警告。
 
 只有需要站内信、后台通知等无入站触发场景时，才开启
 `outbound_gateway_enabled`。此时插件通过 aiohttp 单独监听端口，默认 `8080`，
@@ -132,8 +138,9 @@ astrbot_plugin_omnibot/
 | `stop_event_after_forward` | `true` | 进入转发流程后阻止 AstrBot 的 AI/其他插件处理，失败时也不回落到大模型 |
 | `reply_from_webhook_json` | `true` | 直接代发响应里的 `reply` |
 | `reply_prefix` | 空 | 代发回复统一前缀 |
-| `auto_recall_enabled` | `true` | 仅撤回本插件刚发送的消息 |
+| `auto_recall_enabled` | `true` | 自动撤回插件刚发送的消息 |
 | `auto_recall_delay_seconds` | `15` | 发送成功后多少秒撤回，允许 5 到 120 秒 |
+| `auto_recall_user_message` | `true` | 群聊中同时撤回触发回复的用户指令，需机器人有撤回权限 |
 | `reply_markdown_enabled` | `true` | 把 OmniBot 纯文本模板重排为 Markdown（标题、表格、列表） |
 | `reply_markdown_platforms` | `["qq_official"]` | 启用 Markdown 的平台；QQ 官方可直接渲染，OneBot 等客户端通常不渲染 |
 | `reply_markdown_max_rows` | `40` | 表格/列表最多渲染行数，超出显示省略说明 |
@@ -203,6 +210,7 @@ OmniBot 的回复模板是 `────` 分隔线 + `键：值` 的纯文本�
   "reply_from_webhook_json": true,
   "auto_recall_enabled": true,
   "auto_recall_delay_seconds": 15,
+  "auto_recall_user_message": true,
   "reply_prefix": ""
 }
 ```
