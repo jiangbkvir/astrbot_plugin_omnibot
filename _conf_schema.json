@@ -29,6 +29,24 @@
     "default": 10,
     "hint": "正常不会持续轮询。仅当已经到预计开奖时间但结果尚未生成，或消息暂时发送失败时，才按此间隔复查；最小 3 秒，最大 60 秒。"
   },
+  "guess_auto_retry_enabled": {
+    "description": "猜大小封盘自动续投",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，/guess 大|小 金额 遇到「本期已经封盘」时，插件不再把失败提示发到群里，而是本地登记并在下一期开盘后自动提交同一笔下注，用户无需再次发送。"
+  },
+  "guess_auto_retry_interval_seconds": {
+    "description": "猜大小续投重试间隔",
+    "type": "int",
+    "default": 15,
+    "hint": "等待下一期开盘期间，每隔多少秒向 OmniBot 重新提交一次。过短会增加站点请求，建议 15 到 30 秒；最小 5 秒，最大 120 秒。"
+  },
+  "guess_auto_retry_max_wait_seconds": {
+    "description": "猜大小续投最长等待",
+    "type": "int",
+    "default": 600,
+    "hint": "超过该时间仍未成功提交则停止自动续投并提示用户重新发送。最小 60 秒，最大 1800 秒。"
+  },
   "omnibot_site_url": {
     "description": "OmniBot 站点地址",
     "type": "string",

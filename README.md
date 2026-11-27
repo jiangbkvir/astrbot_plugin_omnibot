@@ -161,6 +161,9 @@ astrbot_plugin_omnibot/
 | `outbound_gateway_enabled` | `false` | 是否开放 OmniBot 反向回调；普通指令无需开启 |
 | `guess_result_watch_enabled` | `true` | 接收猜大小成功下注对应的开奖结果 |
 | `guess_result_watch_retry_seconds` | `10` | 开奖延迟或发送失败时的复查间隔，最小 3 秒 |
+| `guess_auto_retry_enabled` | `true` | 猜大小遇到封盘时自动续投下一期，无需用户重发 |
+| `guess_auto_retry_interval_seconds` | `15` | 等待下一期开盘期间的重试间隔，最小 5 秒 |
+| `guess_auto_retry_max_wait_seconds` | `600` | 自动续投最长等待时间，超时后提示用户重新发送 |
 | `omnibot_site_url` | `http://127.0.0.1:8004` | NexusPHP 根地址，不带结尾 `/` |
 | `qq_bot_secret` | 空 | 必须与 OmniBot 的「QQ 安全密钥」一致 |
 | `gateway_host` | `127.0.0.1` | 回调监听地址；跨内网容器时按需调整 |
@@ -202,6 +205,19 @@ astrbot_plugin_omnibot/
 - 结果送达并 ACK 后立即移除目标；`draw_at + 90 秒` 后停止查询。
 - AstrBot 重启后临时目标不会恢复；用户再次发送 `/guess` 可重新获得活动目标。
 - 主动通知未送达时，可用 `/guess` 查看“我的上期结果”。
+
+### 猜大小封盘自动续投
+
+猜大小每一期都有封盘时间。用户在封盘后发送 `/guess 大 100` 时，OmniBot 会返回
+“本期已经封盘，请等待下一期”。插件默认把这次下注登记为 **自动续投**：
+
+- 群里只提示“已预约下一期”，不再发送失败提示。
+- 插件每隔 `guess_auto_retry_interval_seconds`（默认 15 秒）在本地重新提交同一笔
+  下注，直到下一期开盘成功或达到 `guess_auto_retry_max_wait_seconds`（默认 600 秒）。
+- 续投成功后才扣款，并照常返回 OmniBot 的下注成功结果、登记开奖通知。
+- 续投期间不需要用户再次发送指令；插件重启后未完成的续投会丢失，需要重新发送。
+- 该功能只在回复文本包含“封盘”且原消息可解析为 `大|小 金额` 时触发，不会影响
+  余额不足、日限、绑定失效等其他失败。
 
 ### 回复排版
 

@@ -75,6 +75,12 @@ DEFAULT_FORWARD_QUEUE_SIZE = 200
 DEFAULT_FORWARD_QUEUE_TTL_SECONDS = 120
 DEFAULT_DEDUPE_COOLDOWN_SECONDS = 3
 MAX_DEDUPE_ENTRIES = 2000
+DEFAULT_GUESS_AUTO_RETRY_INTERVAL = 15
+MIN_GUESS_AUTO_RETRY_INTERVAL = 5
+MAX_GUESS_AUTO_RETRY_INTERVAL = 120
+DEFAULT_GUESS_AUTO_RETRY_MAX_WAIT = 600
+MIN_GUESS_AUTO_RETRY_MAX_WAIT = 60
+MAX_GUESS_AUTO_RETRY_MAX_WAIT = 1800
 GATEWAY_HANDLER_PRIORITY = 10000
 QQ_TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken"
 QQ_OPENAPI_BASE = "https://api.bot.qq.com"
@@ -653,6 +659,7 @@ class OmniBotGateway(Star):
         self._guess_watches: dict[int, dict[str, Any]] = {}
         self._guess_watch_task: asyncio.Task | None = None
         self._guess_watch_wakeup = asyncio.Event()
+        self._guess_retry_tasks: set[asyncio.Task] = set()
         self._recall_tasks: set[asyncio.Task] = set()
         self._recall_warnings: set[str] = set()
 
@@ -835,6 +842,32 @@ class OmniBotGateway(Star):
     def guess_result_watch_retry_seconds(self) -> int:
         value = _as_int(self.config.get("guess_result_watch_retry_seconds"), 10)
         return max(3, min(value, 60))
+
+    @property
+    def guess_auto_retry_enabled(self) -> bool:
+        return _as_bool(self.config.get("guess_auto_retry_enabled"), True)
+
+    @property
+    def guess_auto_retry_interval_seconds(self) -> int:
+        value = _as_int(
+            self.config.get("guess_auto_retry_interval_seconds"),
+            DEFAULT_GUESS_AUTO_RETRY_INTERVAL,
+        )
+        return max(
+            MIN_GUESS_AUTO_RETRY_INTERVAL,
+            min(value, MAX_GUESS_AUTO_RETRY_INTERVAL),
+        )
+
+    @property
+    def guess_auto_retry_max_wait_seconds(self) -> int:
+        value = _as_int(
+            self.config.get("guess_auto_retry_max_wait_seconds"),
+            DEFAULT_GUESS_AUTO_RETRY_MAX_WAIT,
+        )
+        return max(
+            MIN_GUESS_AUTO_RETRY_MAX_WAIT,
+            min(value, MAX_GUESS_AUTO_RETRY_MAX_WAIT),
+        )
 
     @property
     def forward_to_omnibot(self) -> bool:
@@ -1192,6 +1225,7 @@ class OmniBotGateway(Star):
         await self._stop_forward_worker()
         await self._stop_auto_recall_tasks()
         await self._stop_guess_result_watch()
+        await self._stop_guess_retry_tasks()
         await self._stop_command_panel_sync()
         await self._stop_gateway()
         await self._close_client()
@@ -2689,6 +2723,8 @@ class OmniBotGateway(Star):
             bool(reply_text),
         )
         if reply_text:
+            if await self._maybe_schedule_guess_retry(event, payload, reply_text):
+                return
             self._observe_limit_reply(event, payload, reply_text)
             await self._send_reply(
                 event,
@@ -2696,6 +2732,233 @@ class OmniBotGateway(Star):
                 payload.get("message_type", "") == "group",
                 str(payload.get("user_id", "") or ""),
             )
+
+    # ------------------------------------------------------------------
+    # 猜大小封盘自动续投：用户只发一次，插件等下一期开盘后代为提交
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _parse_guess_bet_args(raw_message: str) -> tuple[str, str] | None:
+        match = re.search(r"(大|小)\s+([0-9]{1,15})", _as_str(raw_message))
+        if match is None:
+            return None
+        amount = match.group(2)
+        if int(amount) <= 0:
+            return None
+        return match.group(1), amount
+
+    @staticmethod
+    def _is_guess_closed_reply(reply_text: str) -> bool:
+        text = _as_str(reply_text)
+        return any(
+            marker in text
+            for marker in ("封盘", "停止下注", "等待下一期")
+        )
+
+    @staticmethod
+    def _is_guess_retry_transient_reply(reply_text: str) -> bool:
+        text = _as_str(reply_text)
+        if OmniBotGateway._is_guess_closed_reply(text):
+            return True
+        return any(
+            marker in text
+            for marker in (
+                "排队人数较多",
+                "请稍后再试",
+                "系统繁忙",
+                "服务繁忙",
+                "已加入队列",
+            )
+        )
+
+    async def _maybe_schedule_guess_retry(
+        self,
+        event: AstrMessageEvent,
+        payload: dict[str, Any],
+        reply_text: str,
+    ) -> bool:
+        if not self.guess_auto_retry_enabled or not self._is_guess_closed_reply(reply_text):
+            return False
+
+        raw_message = _as_str(
+            payload.get("raw_message")
+            or payload.get("message")
+            or payload.get("message_str")
+        ).strip()
+        bet = self._parse_guess_bet_args(raw_message)
+        if bet is None:
+            return False
+
+        session = getattr(event, "session", None)
+        if session is None:
+            return False
+
+        side_text, amount = bet
+        is_group = payload.get("message_type", "") == "group"
+        user_id = _as_str(payload.get("user_id")).strip()
+        notice = (
+            "⏳ [猜大小自动续投]\n"
+            "────────────────\n"
+            "本期已经封盘，已为你预约下一期。\n"
+            f"下注：{side_text} {amount} 魔力\n"
+            "下一期开盘后会自动提交，无需再次发送。\n"
+            "────────────────\n"
+            "当前这一注尚未扣款，成功后会返回下注结果。"
+        )
+        try:
+            await self._send_reply(event, notice, is_group, user_id)
+        except Exception as exc:  # noqa: BLE001
+            self.logger.warning("猜大小自动续投提示发送失败：%s", exc)
+
+        task = asyncio.create_task(
+            self._run_guess_retry_loop(
+                session=session,
+                user_id=user_id,
+                is_group=is_group,
+                payload=dict(payload),
+                side_text=side_text,
+                amount=amount,
+            ),
+            name="omnibot-guess-auto-retry",
+        )
+        self._guess_retry_tasks.add(task)
+        task.add_done_callback(self._guess_retry_tasks.discard)
+        self.logger.info(
+            "猜大小封盘，已登记自动续投：user=%s side=%s amount=%s wait=%ss",
+            user_id or "-",
+            side_text,
+            amount,
+            self.guess_auto_retry_max_wait_seconds,
+        )
+        return True
+
+    async def _guess_retry_sleep(self, seconds: float) -> None:
+        await asyncio.sleep(seconds)
+
+    async def _run_guess_retry_loop(
+        self,
+        *,
+        session: Any,
+        user_id: str,
+        is_group: bool,
+        payload: dict[str, Any],
+        side_text: str,
+        amount: str,
+        max_wait_seconds: float | None = None,
+    ) -> None:
+        started = time.monotonic()
+        max_wait = (
+            float(self.guess_auto_retry_max_wait_seconds)
+            if max_wait_seconds is None
+            else max(0.0, float(max_wait_seconds))
+        )
+        interval = float(self.guess_auto_retry_interval_seconds)
+
+        try:
+            while self.enabled:
+                elapsed = time.monotonic() - started
+                if elapsed >= max_wait:
+                    break
+
+                await self._guess_retry_sleep(min(interval, max(0.1, max_wait - elapsed)))
+                if not self.enabled:
+                    return
+
+                reply_text, omnibot_meta = await self._post_to_omnibot(payload)
+                self._register_guess_result_watch(omnibot_meta)
+
+                if reply_text is None:
+                    self.logger.warning(
+                        "猜大小自动续投请求失败，稍后重试：user=%s side=%s amount=%s",
+                        user_id or "-",
+                        side_text,
+                        amount,
+                    )
+                    continue
+                if not reply_text:
+                    continue
+                if self._is_guess_retry_transient_reply(reply_text):
+                    continue
+
+                await self._send_session_notice(
+                    session,
+                    user_id,
+                    is_group,
+                    reply_text,
+                )
+                self.logger.info(
+                    "猜大小自动续投已完成：user=%s side=%s amount=%s",
+                    user_id or "-",
+                    side_text,
+                    amount,
+                )
+                return
+
+            if self.enabled:
+                await self._send_session_notice(
+                    session,
+                    user_id,
+                    is_group,
+                    (
+                        "❌ [猜大小自动续投超时]\n"
+                        "────────────────\n"
+                        f"等待下一期开盘超过 {int(max_wait)} 秒，本次下注未提交。\n"
+                        f"请稍后重新发送 /guess {side_text} {amount}。\n"
+                        "────────────────"
+                    ),
+                )
+                self.logger.warning(
+                    "猜大小自动续投等待超时：user=%s side=%s amount=%s",
+                    user_id or "-",
+                    side_text,
+                    amount,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self.logger.error("猜大小自动续投异常：%s", exc)
+
+    async def _send_session_notice(
+        self,
+        session: Any,
+        user_id: str,
+        is_group: bool,
+        text: str,
+    ) -> None:
+        body = _as_str(text).strip()
+        if not body:
+            return
+        prefix = self.reply_prefix.strip()
+        if prefix:
+            body = f"{prefix}{body}"
+
+        chain: list = []
+        platform_name = ""
+        try:
+            platform = self._find_platform_for_session(session)
+            if platform is not None:
+                platform_name = _as_str(platform.meta().name).strip().lower()
+        except Exception:
+            platform_name = ""
+        if is_group and user_id and platform_name in ONEBOT_PLATFORM_NAMES:
+            chain.append(Comp.At(qq=_to_int_if_possible(user_id)))
+        chain.append(Comp.Plain(text=body))
+
+        try:
+            await self._send_session_chain(
+                session,
+                MessageChain(chain=chain, use_markdown_=False),
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.logger.error("猜大小自动续投结果发送失败：%s", exc)
+
+    async def _stop_guess_retry_tasks(self) -> None:
+        tasks = list(self._guess_retry_tasks)
+        self._guess_retry_tasks.clear()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     def _forward_item_expired(self, enqueued_at: float | None) -> bool:
         ttl = self.forward_queue_ttl_seconds
