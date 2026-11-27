@@ -949,6 +949,12 @@ class OmniBotGateway(Star):
                 ["POST"],
                 "清空 OmniBot 过滤记录",
             ),
+            (
+                "/limit-filter/records/clear-user",
+                self._web_limit_filter_clear_user_records,
+                ["POST"],
+                "按用户清空 OmniBot 过滤记录",
+            ),
         )
         for route, handler, methods, description in routes:
             try:
@@ -986,6 +992,23 @@ class OmniBotGateway(Star):
     async def _web_limit_filter_clear_records(self):
         return json_response(
             {"cleared": self._get_limit_filter_store().clear()}
+        )
+
+    async def _web_limit_filter_clear_user_records(self):
+        payload = await web_request.json(default={})
+        if not isinstance(payload, dict):
+            return error_response("invalid payload")
+        user_id = _as_str(payload.get("user_id")).strip()
+        if not user_id:
+            return error_response("user_id is required")
+        platform = _as_str(payload.get("platform")).strip()
+        return json_response(
+            {
+                "cleared": self._get_limit_filter_store().clear_user(
+                    user_id=user_id,
+                    platform=platform,
+                )
+            }
         )
 
     @staticmethod

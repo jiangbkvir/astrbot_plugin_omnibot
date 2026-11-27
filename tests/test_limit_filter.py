@@ -184,6 +184,103 @@ class LimitFilterStoreTest(unittest.TestCase):
             )
         )
 
+    def test_clear_user_removes_all_commands_and_keeps_other_users(self) -> None:
+        for command in ("/sign", "/lottery"):
+            self.store.record_hit(
+                platform="aiocqhttp",
+                user_id="10001",
+                nickname="张三",
+                command=command,
+                pattern="您今天已经签到过了",
+                reply="✅ 您今天已经签到过了！",
+            )
+        self.store.record_hit(
+            platform="aiocqhttp",
+            user_id="10002",
+            nickname="李四",
+            command="/sign",
+            pattern="您今天已经签到过了",
+            reply="✅ 您今天已经签到过了！",
+        )
+
+        cleared = self.store.clear_user(
+            platform="aiocqhttp",
+            user_id="10001",
+        )
+
+        self.assertEqual(2, cleared)
+        self.assertIsNone(
+            self.store.find_block(
+                platform="aiocqhttp",
+                user_id="10001",
+                command="/sign",
+            )
+        )
+        self.assertIsNone(
+            self.store.find_block(
+                platform="aiocqhttp",
+                user_id="10001",
+                command="/lottery",
+            )
+        )
+        self.assertIsNotNone(
+            self.store.find_block(
+                platform="aiocqhttp",
+                user_id="10002",
+                command="/sign",
+            )
+        )
+
+        reloaded = limit_filter.LimitFilterStore(self.path)
+        self.assertIsNone(
+            reloaded.find_block(
+                platform="aiocqhttp",
+                user_id="10001",
+                command="/sign",
+            )
+        )
+        self.assertIsNotNone(
+            reloaded.find_block(
+                platform="aiocqhttp",
+                user_id="10002",
+                command="/sign",
+            )
+        )
+
+    def test_clear_user_can_scope_to_platform_or_all_platforms(self) -> None:
+        for platform in ("aiocqhttp", "qq_official"):
+            self.store.record_hit(
+                platform=platform,
+                user_id="10001",
+                nickname="张三",
+                command="/sign",
+                pattern="您今天已经签到过了",
+                reply="✅ 您今天已经签到过了！",
+            )
+
+        self.assertEqual(
+            1,
+            self.store.clear_user(
+                platform="aiocqhttp",
+                user_id="10001",
+            ),
+        )
+        self.assertIsNotNone(
+            self.store.find_block(
+                platform="qq_official",
+                user_id="10001",
+                command="/sign",
+            )
+        )
+        self.assertEqual(1, self.store.clear_user(user_id="10001"))
+        self.assertIsNone(
+            self.store.find_block(
+                platform="qq_official",
+                user_id="10001",
+                command="/sign",
+            )
+        )
+
     def test_state_is_persisted_and_reloaded(self) -> None:
         self.store.set_rules(["您今天已经签到过了", "今日可玩次数已用完"])
         self.store.record_hit(

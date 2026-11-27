@@ -62,7 +62,8 @@ OneBot（NapCat、LLOneBot、Lagrange）使用发送接口返回的真实 `messa
   自动清除对应记录。
 - 过滤规则可用 `limit_filter_patterns` 配置（每行一条），也可以在 AstrBot
   插件详情页打开「OmniBot 过滤池」可视化视图，动态增删规则、查看和删除
-  按用户绑定的拦截记录。
+  按用户绑定的拦截记录，或按用户一键清空当前平台的全部拦截记录；清空后
+  该用户可立即重新请求 OmniBot。
 
 只有需要站内信、后台通知等无入站触发场景时，才开启
 `outbound_gateway_enabled`。此时插件通过 aiohttp 单独监听端口，默认 `8080`，

@@ -81,6 +81,8 @@ function renderRecords() {
     );
 
     const action = document.createElement("td");
+    const actionGroup = document.createElement("div");
+    actionGroup.className = "row-actions";
     const remove = document.createElement("button");
     remove.type = "button";
     remove.className = "icon danger";
@@ -95,7 +97,37 @@ function renderRecords() {
         showStatus(`删除失败：${error.message}`, "error");
       }
     });
-    action.append(remove);
+
+    const clearUser = document.createElement("button");
+    clearUser.type = "button";
+    clearUser.className = "icon danger";
+    clearUser.textContent = "清除该用户";
+    clearUser.addEventListener("click", async () => {
+      const nickname = record.nickname || "该用户";
+      const platform = record.platform || "当前平台";
+      const confirmed = window.confirm(
+        `确定清空 ${nickname}（${record.user_id}）在 ${platform} 的所有指令拦截记录吗？清空后可立即重新请求 OmniBot。`,
+      );
+      if (!confirmed) {
+        return;
+      }
+      try {
+        const data = await bridge.apiPost(
+          "limit-filter/records/clear-user",
+          {
+            platform: record.platform || "",
+            user_id: record.user_id,
+          },
+        );
+        await loadState();
+        showStatus(`已清除该用户 ${Number(data.cleared) || 0} 条记录`);
+      } catch (error) {
+        showStatus(`清除失败：${error.message}`, "error");
+      }
+    });
+
+    actionGroup.append(remove, clearUser);
+    action.append(actionGroup);
     row.append(action);
     dom.records.append(row);
   });

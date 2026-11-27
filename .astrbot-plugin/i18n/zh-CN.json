@@ -2,7 +2,7 @@
   "views": {
     "limit-filter": {
       "title": "OmniBot 过滤池",
-      "description": "查看模糊匹配规则，以及按用户和指令绑定的当日拦截记录。"
+      "description": "查看模糊匹配规则和按用户绑定的当日拦截记录，支持单条删除、按用户清除或清空全部。"
     }
   }
 }

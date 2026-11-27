@@ -195,6 +195,11 @@ tr:last-child td {
   border-bottom: none;
 }
 
+.row-actions {
+  display: flex;
+  gap: 6px;
+}
+
 .empty {
   padding: 18px 4px 4px;
   font-size: 13px;

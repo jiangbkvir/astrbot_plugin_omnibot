@@ -308,6 +308,28 @@ class LimitFilterStore:
         self.save()
         return True
 
+    def clear_user(self, *, user_id: str, platform: str = "") -> int:
+        user_id = str(user_id or "").strip()
+        if not user_id:
+            return 0
+        platform = str(platform or "").strip().lower()
+        pruned = self._prune_locked(save=False)
+        targets = [
+            key
+            for key, record in self._records.items()
+            if str(record.get("user_id") or "").strip() == user_id
+            and (
+                not platform
+                or str(record.get("platform") or "").strip().lower()
+                == platform
+            )
+        ]
+        for key in targets:
+            self._records.pop(key, None)
+        if targets or pruned:
+            self.save()
+        return len(targets)
+
     def clear(self) -> int:
         count = len(self._records)
         self._records.clear()
