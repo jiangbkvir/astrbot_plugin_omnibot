@@ -45,6 +45,7 @@ try:  # AstrBot 以包方式加载插件时使用相对导入。
         DEFAULT_SIMILARITY,
         LimitFilterStore,
         extract_command_key,
+        split_command,
     )
 except ImportError:  # 测试或脚本方式直接加载 main.py 时回退到同级模块。
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -53,6 +54,7 @@ except ImportError:  # 测试或脚本方式直接加载 main.py 时回退到同
         DEFAULT_SIMILARITY,
         LimitFilterStore,
         extract_command_key,
+        split_command,
     )
 
 try:
@@ -70,10 +72,15 @@ MAX_BODY_BYTES = 1024 * 1024
 MIN_SECRET_BYTES = 16
 MARKDOWN_MAX_CHARS = 3500
 DEFAULT_FORWARD_QUEUE_SIZE = 200
+DEFAULT_FORWARD_QUEUE_TTL_SECONDS = 120
+DEFAULT_DEDUPE_COOLDOWN_SECONDS = 3
+MAX_DEDUPE_ENTRIES = 2000
 GATEWAY_HANDLER_PRIORITY = 10000
 QQ_TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken"
 QQ_OPENAPI_BASE = "https://api.bot.qq.com"
-DEFAULT_PANEL_SYNC_INTERVAL = 300
+DEFAULT_PANEL_SYNC_INTERVAL = 1800
+MIN_PANEL_SYNC_INTERVAL = 1800
+PANEL_SYNC_FULL_VERIFY_EVERY = 12
 DEFAULT_PANEL_REMARK = "OmniBot 自动同步指令面板"
 MAX_PANEL_ITEMS = 20
 PANEL_SYNC_INITIAL_DELAY = 3
@@ -136,6 +143,19 @@ PANEL_COMMAND_DESC_HINTS: dict[str, str] = {
 }
 
 _CQ_PREFIX_RE = re.compile(r"\[\s*cq\s*:", re.IGNORECASE)
+
+# Omni 只处理带前缀的指令；转账除外，它用 ``@成员 +金额`` 触发。
+_TRANSFER_CQ_RE = re.compile(
+    r"\[\s*cq\s*:\s*at\s*,[^\]]*\]\s*\+\s*\d+",
+    re.IGNORECASE,
+)
+
+# 与 Omni 的冷却语义一致：同一用户在主指令维度上 3 秒内只处理一次。
+_COOLDOWN_COMMANDS = frozenset({"/sign", "/guess", "/transfer"})
+# 参数不同代表不同操作，去重键必须带上参数，避免误拦。
+_ARG_SENSITIVE_COMMANDS = frozenset({"/bind", "/unbind", "/fl", "/help", "/me", "/pool"})
+# 抽奖、发红包、抢红包允许连点，完全跳过本地去重。
+_DEDUPE_SKIP_COMMANDS = frozenset({"/lottery", "/rp", "/grab"})
 
 
 class QqOpenApiError(RuntimeError):
@@ -617,8 +637,18 @@ class OmniBotGateway(Star):
         self._panel_sync_task: asyncio.Task | None = None
         self._panel_sync_stop: asyncio.Event | None = None
         self._qq_token_cache: dict[str, tuple[str, float]] = {}
-        self._qq_panel_command_names: set[str] = set()
+        # 首次同步完成前先用内置清单兜底，避免面板点击（无斜杠）被门禁丢弃。
+        self._qq_panel_command_names: set[str] = (
+            {item["name"] for item in DEFAULT_PANEL_ITEMS}
+            if self.command_panel_fallback_enabled
+            else set()
+        )
         self._panel_fallback_logged = False
+        self._panel_sync_state: dict[str, Any] = {}
+        self._panel_sync_skipped = 0
+
+        # 入站去重：key = 平台 + 用户 + 主指令 +（可选）规范化参数。
+        self._dedupe_seen: dict[tuple[str, str, str, str], float] = {}
 
         self._guess_watches: dict[int, dict[str, Any]] = {}
         self._guess_watch_task: asyncio.Task | None = None
@@ -700,6 +730,30 @@ class OmniBotGateway(Star):
     @property
     def forward_queue_size(self) -> int:
         return max(1, self._forward_queue_size)
+
+    @property
+    def forward_queue_ttl_seconds(self) -> int:
+        value = _as_int(
+            self.config.get("forward_queue_ttl_seconds"),
+            DEFAULT_FORWARD_QUEUE_TTL_SECONDS,
+        )
+        return max(0, value)
+
+    @property
+    def inbound_gate_enabled(self) -> bool:
+        return _as_bool(self.config.get("inbound_gate_enabled"), True)
+
+    @property
+    def dedupe_enabled(self) -> bool:
+        return _as_bool(self.config.get("dedupe_enabled"), True)
+
+    @property
+    def dedupe_cooldown_seconds(self) -> int:
+        value = _as_int(
+            self.config.get("dedupe_cooldown_seconds"),
+            DEFAULT_DEDUPE_COOLDOWN_SECONDS,
+        )
+        return max(0, value)
 
     @property
     def timeout(self) -> int:
@@ -809,7 +863,8 @@ class OmniBotGateway(Star):
             self.config.get("command_panel_sync_interval"),
             DEFAULT_PANEL_SYNC_INTERVAL,
         )
-        return max(30, value)
+        # 清单接口本身很轻，但每次同步都会查 QQ 面板，统一按 30 分钟起算。
+        return max(MIN_PANEL_SYNC_INTERVAL, value)
 
     @property
     def command_panel_target_type(self) -> str:
@@ -1034,13 +1089,21 @@ class OmniBotGateway(Star):
         if not command:
             return None
         platform = _as_str(event.get_platform_name()).strip().lower()
-        record = self._get_limit_filter_store().find_block(
+        store = self._get_limit_filter_store()
+        record = store.find_block(
             platform=platform,
             user_id=user_id,
             command=command,
         )
         if record is None:
             return None
+        updated = store.increment_hit(
+            platform=platform,
+            user_id=user_id,
+            command=command,
+        )
+        if updated is not None:
+            record = updated
         return command, record
 
     def _observe_limit_reply(
@@ -2142,6 +2205,22 @@ class OmniBotGateway(Star):
                 )
                 return False
 
+        revision = _as_str(manifest.get("revision")).strip()
+        signature = self._panel_sync_signature(
+            items,
+            target_type,
+            desired_groups,
+            remark,
+        )
+        if self._panel_sync_can_skip(revision, signature):
+            self._panel_sync_skipped = getattr(self, "_panel_sync_skipped", 0) + 1
+            self.logger.debug(
+                "QQ 指令面板清单未变化，跳过本次同步：revision=%s skipped=%s",
+                revision[:12] or "-",
+                self._panel_sync_skipped,
+            )
+            return False
+
         self.logger.debug("QQ 指令面板同步：正在获取 QQ access_token。")
         token = await self._get_qq_access_token(platform)
         self.logger.debug("QQ 指令面板同步：access_token 已获取。")
@@ -2185,6 +2264,7 @@ class OmniBotGateway(Star):
                 len(items),
                 len(desired_groups),
             )
+            self._record_panel_sync(revision, signature, panel_id)
             return True
 
         panel_id = _as_str(existing.get("panel_id")).strip()
@@ -2232,11 +2312,122 @@ class OmniBotGateway(Star):
             self.logger.debug(
                 "QQ 指令面板无变化：panel_id=%s commands=%s", panel_id, len(items)
             )
+        self._record_panel_sync(revision, signature, panel_id)
         return panel_changed or targets_changed
+
+    def _panel_sync_can_skip(self, revision: str, signature: str) -> bool:
+        if not revision:
+            # 内置兜底清单没有 revision，必须走完整同步比对。
+            return False
+        state = getattr(self, "_panel_sync_state", None) or {}
+        if not state.get("ok"):
+            return False
+        if not state.get("panel_id"):
+            return False
+        if state.get("revision") != revision or state.get("signature") != signature:
+            return False
+        if getattr(self, "_panel_sync_skipped", 0) >= PANEL_SYNC_FULL_VERIFY_EVERY:
+            # 定期完整核对，避免面板被外部删除或改坏后长期不修复。
+            self._panel_sync_skipped = 0
+            return False
+        return True
+
+    def _panel_sync_signature(
+        self,
+        items: list[dict],
+        target_type: str,
+        desired_groups: list[str],
+        remark: str,
+    ) -> str:
+        return json.dumps(
+            {
+                "items": items,
+                "target_type": target_type,
+                "groups": desired_groups,
+                "platform_id": self.command_panel_platform_id,
+                "remark": remark,
+                "max_items": self.command_panel_max_items,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+
+    def _record_panel_sync(
+        self, revision: str, signature: str, panel_id: str
+    ) -> None:
+        self._panel_sync_state = {
+            "ok": True,
+            "revision": revision,
+            "signature": signature,
+            "panel_id": panel_id,
+        }
+        self._panel_sync_skipped = 0
 
     # ------------------------------------------------------------------
     # QQ -> 网关 -> OmniBot
     # ------------------------------------------------------------------
+    def _should_forward_message(self, raw_message: str) -> bool:
+        """只放行 Omni 会真正处理的指令与转账，其余在本地丢弃。"""
+        if not self.inbound_gate_enabled:
+            return True
+        text = str(raw_message or "").strip()
+        if not text:
+            return False
+        if extract_command_key(text).startswith("/"):
+            return True
+        return bool(_TRANSFER_CQ_RE.search(text))
+
+    def _should_drop_duplicate(self, event: AstrMessageEvent, message: str) -> bool:
+        """按 Omni 的冷却语义做本地镜像去重，重复请求不再发往站点。"""
+        if not self.dedupe_enabled:
+            return False
+        cooldown = self.dedupe_cooldown_seconds
+        if cooldown <= 0:
+            return False
+        command, args = split_command(message)
+        if not command.startswith("/") or command in _DEDUPE_SKIP_COMMANDS:
+            return False
+        if command in _COOLDOWN_COMMANDS:
+            scope = ""
+        elif command in _ARG_SENSITIVE_COMMANDS:
+            scope = args
+        else:
+            return False
+        platform = _as_str(event.get_platform_name()).strip().lower()
+        user_id = _as_str(event.get_sender_id()).strip()
+        if not user_id:
+            return False
+        seen = getattr(self, "_dedupe_seen", None)
+        if seen is None:
+            seen = self._dedupe_seen = {}
+        now = time.monotonic()
+        self._prune_dedupe(seen, now, cooldown)
+        key = (platform, user_id, command, scope)
+        last_seen = seen.get(key)
+        if last_seen is not None and now - last_seen < cooldown:
+            return True
+        seen[key] = now
+        return False
+
+    def _prune_dedupe(
+        self, seen: dict[tuple[str, str, str, str], float], now: float, cooldown: int
+    ) -> None:
+        if len(seen) < MAX_DEDUPE_ENTRIES:
+            return
+        expired = [
+            key
+            for key, last_seen in seen.items()
+            if now - last_seen >= cooldown
+        ]
+        for key in expired:
+            seen.pop(key, None)
+        if len(seen) >= MAX_DEDUPE_ENTRIES:
+            newest = sorted(seen.items(), key=lambda item: item[1], reverse=True)
+            kept = dict(newest[: MAX_DEDUPE_ENTRIES // 2])
+            seen.clear()
+            seen.update(kept)
+
     # 网关必须先于 AstrBot 的聊天开关、AI 和其他群管插件拿到原始事件，
     # 否则 stop_event() 会让 OmniBot 指令根本没有机会转发。
     @filter.event_message_type(
@@ -2297,6 +2488,14 @@ class OmniBotGateway(Star):
             )
             return
 
+        if not self._should_forward_message(raw_message):
+            # 普通聊天、图片、表情等 Omni 只会返回 ignored_no_prefix；
+            # 这里直接放行给 AstrBot 本地 AI，不消耗站点资源。
+            self.logger.debug(
+                "本地门禁拦下普通消息：group=%s user=%s", group_id or "-", user_id
+            )
+            return
+
         blocked = self._limit_block_for_event(event, sender_openid)
         if blocked is not None:
             command, record = blocked
@@ -2311,6 +2510,16 @@ class OmniBotGateway(Star):
                 event.stop_event()
                 await self._send_reply(event, cached_reply, is_group, user_id)
                 return
+
+        if self._should_drop_duplicate(event, raw_message):
+            # 用户连续点按同一条指令时静默丢弃，避免站点重复处理。
+            self.logger.info(
+                "重复指令已在插件端静默丢弃：user=%s command=%s",
+                user_id,
+                extract_command_key(raw_message),
+            )
+            event.stop_event()
+            return
 
         self.logger.info(
             "OmniBot 网关命中：type=%s group=%s omnibot_group=%s user=%s",
@@ -2380,7 +2589,8 @@ class OmniBotGateway(Star):
         # 队列已满时丢弃最旧的队首消息，保证始终优先响应最新指令。
         if queue.full():
             try:
-                dropped_event, _ = queue.get_nowait()
+                dropped_item = queue.get_nowait()
+                dropped_event = dropped_item[0]
                 queue.task_done()
                 if self.stop_event_after_forward:
                     dropped_event.stop_event()
@@ -2392,7 +2602,7 @@ class OmniBotGateway(Star):
             )
 
         try:
-            queue.put_nowait((event, payload))
+            queue.put_nowait((event, payload, time.monotonic()))
         except asyncio.QueueFull:  # 理论不可达，防御性兜底。
             self.logger.error(
                 "OmniBot 转发队列再次已满，丢弃最新消息：user=%s",
@@ -2408,8 +2618,23 @@ class OmniBotGateway(Star):
             return
         try:
             while True:
-                event, payload = await queue.get()
+                item = await queue.get()
                 try:
+                    if isinstance(item, tuple) and len(item) == 3:
+                        event, payload, enqueued_at = item
+                    else:
+                        event, payload = item  # type: ignore[misc]
+                        enqueued_at = None
+                    if self._forward_item_expired(enqueued_at):
+                        self.logger.warning(
+                            "OmniBot 转发队列等待超时，本地丢弃：type=%s group=%s user=%s",
+                            payload.get("message_type", "-"),
+                            payload.get("group_id", "") or payload.get("group_openid", "-"),
+                            payload.get("user_id", "-"),
+                        )
+                        if self.stop_event_after_forward:
+                            event.stop_event()
+                        continue
                     await self._process_forward_item(event, payload)
                 except asyncio.CancelledError:
                     raise
@@ -2425,6 +2650,33 @@ class OmniBotGateway(Star):
     async def _process_forward_item(
         self, event: AstrMessageEvent, payload: dict
     ) -> None:
+        # 排队期间用户可能已经触发过日限提示，发送前再核对一次过滤池，
+        # 命中就本地回放，避免把过期指令又发给站点。
+        blocked = self._limit_block_for_event(
+            event,
+            _as_str(payload.get("user_id")).strip()
+            or _as_str(event.get_sender_id()).strip(),
+        )
+        if blocked is not None:
+            command, record = blocked
+            cached_reply = _as_str(record.get("reply")).strip()
+            if cached_reply:
+                self.logger.info(
+                    "排队复查命中过滤池，本地回放：user=%s command=%s rule=%s",
+                    payload.get("user_id", "-"),
+                    command,
+                    _as_str(record.get("pattern")).strip() or "-",
+                )
+                if self.stop_event_after_forward:
+                    event.stop_event()
+                await self._send_reply(
+                    event,
+                    cached_reply,
+                    payload.get("message_type", "") == "group",
+                    _as_str(payload.get("user_id")).strip(),
+                )
+                return
+
         reply_text, omnibot_meta = await self._post_to_omnibot(payload)
         self._register_guess_result_watch(omnibot_meta)
         if reply_text is None:
@@ -2444,6 +2696,12 @@ class OmniBotGateway(Star):
                 payload.get("message_type", "") == "group",
                 str(payload.get("user_id", "") or ""),
             )
+
+    def _forward_item_expired(self, enqueued_at: float | None) -> bool:
+        ttl = self.forward_queue_ttl_seconds
+        if ttl <= 0 or enqueued_at is None:
+            return False
+        return time.monotonic() - enqueued_at > ttl
 
     def _print_incoming(
         self,
@@ -2832,13 +3090,19 @@ class OmniBotGateway(Star):
                     if watch.get("awaiting_ack")
                     and float(watch.get("next_check_at", now)) <= now
                 ]
-                for target_id in awaiting_ack_due:
-                    if await self._ack_guess_result(target_id, "sent"):
-                        self._guess_watches.pop(target_id, None)
-                    elif target_id in self._guess_watches:
-                        self._guess_watches[target_id]["next_check_at"] = (
-                            now + self.guess_result_watch_retry_seconds
-                        )
+                if awaiting_ack_due:
+                    acked = await self._ack_guess_results(
+                        [
+                            self._guess_ack_entry(target_id, "sent")
+                            for target_id in awaiting_ack_due
+                        ]
+                    )
+                    retry_at = time.time() + self.guess_result_watch_retry_seconds
+                    for target_id in awaiting_ack_due:
+                        if acked:
+                            self._guess_watches.pop(target_id, None)
+                        elif target_id in self._guess_watches:
+                            self._guess_watches[target_id]["next_check_at"] = retry_at
 
                 if not self._guess_watches:
                     break
@@ -2893,6 +3157,9 @@ class OmniBotGateway(Star):
                 deliveries = response.get("deliveries")
                 if not isinstance(deliveries, list):
                     deliveries = []
+                sent_ids: list[int] = []
+                failed_acks: list[dict[str, Any]] = []
+                retry_ids: list[int] = []
                 for delivery in deliveries:
                     if not isinstance(delivery, dict):
                         continue
@@ -2904,25 +3171,35 @@ class OmniBotGateway(Star):
                         delivery
                     )
                     if sent:
-                        if await self._ack_guess_result(target_id, "sent"):
-                            self._guess_watches.pop(target_id, None)
-                        elif target_id in self._guess_watches:
-                            watch = self._guess_watches[target_id]
-                            watch["awaiting_ack"] = True
-                            watch["next_check_at"] = (
-                                time.time() + self.guess_result_watch_retry_seconds
-                            )
+                        sent_ids.append(target_id)
                     else:
-                        await self._ack_guess_result(
-                            target_id,
-                            "failed",
-                            error_code,
-                            error,
-                        )
-                        if target_id in self._guess_watches:
-                            self._guess_watches[target_id]["next_check_at"] = (
-                                time.time() + self.guess_result_watch_retry_seconds
+                        failed_acks.append(
+                            self._guess_ack_entry(
+                                target_id, "failed", error_code, error
                             )
+                        )
+                        retry_ids.append(target_id)
+
+                ack_entries = [
+                    self._guess_ack_entry(target_id, "sent")
+                    for target_id in sent_ids
+                ] + failed_acks
+                acked = (
+                    await self._ack_guess_results(ack_entries)
+                    if ack_entries
+                    else True
+                )
+                retry_at = time.time() + self.guess_result_watch_retry_seconds
+                for target_id in sent_ids:
+                    if acked:
+                        self._guess_watches.pop(target_id, None)
+                    elif target_id in self._guess_watches:
+                        watch = self._guess_watches[target_id]
+                        watch["awaiting_ack"] = True
+                        watch["next_check_at"] = retry_at
+                for target_id in retry_ids:
+                    if target_id in self._guess_watches:
+                        self._guess_watches[target_id]["next_check_at"] = retry_at
 
                 watches = response.get("watches")
                 if not isinstance(watches, list):
@@ -3056,20 +3333,41 @@ class OmniBotGateway(Star):
         error_code: str = "",
         error: str = "",
     ) -> bool:
-        response = await self._post_omnibot_site_json(
-            "/api/omnibot/qq/outbox/ack",
-            {
-                "deliveries": [
-                    {
-                        "id": target_id,
-                        "status": status,
-                        "error_code": error_code,
-                        "error": error[:500],
-                    }
-                ]
-            },
+        return await self._ack_guess_results(
+            [self._guess_ack_entry(target_id, status, error_code, error)]
         )
-        return response is not None
+
+    @staticmethod
+    def _guess_ack_entry(
+        target_id: int,
+        status: str,
+        error_code: str = "",
+        error: str = "",
+    ) -> dict[str, Any]:
+        return {
+            "id": target_id,
+            "status": status,
+            "error_code": error_code,
+            "error": error[:500],
+        }
+
+    async def _ack_guess_results(
+        self, deliveries: list[dict[str, Any]]
+    ) -> bool:
+        """把本轮所有 ACK 合并成尽量少的请求，Omni 单次最多 100 条。"""
+        entries = [entry for entry in deliveries if entry]
+        if not entries:
+            return True
+        ok = True
+        for offset in range(0, len(entries), 100):
+            chunk = entries[offset : offset + 100]
+            response = await self._post_omnibot_site_json(
+                "/api/omnibot/qq/outbox/ack",
+                {"deliveries": chunk},
+            )
+            if response is None:
+                ok = False
+        return ok
 
     async def _post_omnibot_site_json(
         self,

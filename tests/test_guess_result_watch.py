@@ -65,7 +65,7 @@ class GuessResultWatchTest(unittest.IsolatedAsyncioTestCase):
     async def test_delivery_is_sent_acknowledged_and_then_stops(self) -> None:
         plugin = self.make_plugin()
         send_calls = 0
-        ack_calls = 0
+        ack_batches: list[list[dict]] = []
 
         async def fake_post(path, payload):
             return {
@@ -86,14 +86,13 @@ class GuessResultWatchTest(unittest.IsolatedAsyncioTestCase):
             send_calls += 1
             return True, "", ""
 
-        async def fake_ack(target_id, status, error_code="", error=""):
-            nonlocal ack_calls
-            ack_calls += 1
+        async def fake_ack(deliveries):
+            ack_batches.append(list(deliveries))
             return True
 
         plugin._post_omnibot_site_json = fake_post
         plugin._send_guess_result_delivery = fake_send
-        plugin._ack_guess_result = fake_ack
+        plugin._ack_guess_results = fake_ack
         plugin._register_guess_result_watch(
             {
                 "guess_result_watch": {
@@ -109,7 +108,62 @@ class GuessResultWatchTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(plugin._guess_watch_task, timeout=2)
 
         self.assertEqual(1, send_calls)
-        self.assertEqual(1, ack_calls)
+        self.assertEqual([[{"id": 7, "status": "sent", "error_code": "", "error": ""}]], ack_batches)
+        self.assertEqual({}, plugin._guess_watches)
+
+    async def test_multiple_deliveries_acknowledged_in_one_batch(self) -> None:
+        plugin = self.make_plugin()
+
+        async def fake_post(path, payload):
+            if path.endswith("/ack"):
+                return {"status": "ok"}
+            return {
+                "deliveries": [
+                    {
+                        "target_id": 11,
+                        "chat_type": "group",
+                        "chat_id": "1130256473",
+                        "messages": ["## 开奖结果"],
+                    },
+                    {
+                        "target_id": 12,
+                        "chat_type": "group",
+                        "chat_id": "1130256473",
+                        "messages": ["## 开奖结果"],
+                    },
+                ],
+                "watches": [],
+                "expired_ids": [],
+            }
+
+        ack_payloads: list[list[dict]] = []
+
+        async def fake_ack(deliveries):
+            ack_payloads.append(list(deliveries))
+            return True
+
+        async def fake_send(delivery):
+            return delivery["target_id"] != 12, "send_failed", "boom"
+
+        plugin._post_omnibot_site_json = fake_post
+        plugin._send_guess_result_delivery = fake_send
+        plugin._ack_guess_results = fake_ack
+        plugin._register_guess_result_watch(
+            {
+                "guess_result_watch": {
+                    "target_id": 11,
+                    "chat_type": "group",
+                    "chat_id": "1130256473",
+                    "next_check_at": "2026-10-30T00:00:00+00:00",
+                    "expires_at": "2099-10-30T00:00:00+00:00",
+                }
+            }
+        )
+        await asyncio.wait_for(plugin._guess_watch_task, timeout=2)
+
+        self.assertEqual(1, len(ack_payloads))
+        statuses = {entry["id"]: entry["status"] for entry in ack_payloads[0]}
+        self.assertEqual({11: "sent", 12: "failed"}, statuses)
         self.assertEqual({}, plugin._guess_watches)
 
     async def test_first_check_waits_for_server_next_check_time(self) -> None:

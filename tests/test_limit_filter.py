@@ -77,6 +77,15 @@ class LimitFilterMatchTest(unittest.TestCase):
         )
         self.assertEqual("", limit_filter.extract_command_key("   "))
 
+    def test_split_command_returns_normalized_arguments(self) -> None:
+        self.assertEqual(("/bind", "key-a"), limit_filter.split_command("/bind key-a"))
+        self.assertEqual(
+            ("/bind", "key-b"),
+            limit_filter.split_command("[CQ:reply,id=5] /bind  key-b"),
+        )
+        self.assertEqual(("/sign", ""), limit_filter.split_command("/sign"))
+        self.assertEqual(("", ""), limit_filter.split_command("   "))
+
 
 class LimitFilterStoreTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -180,6 +189,37 @@ class LimitFilterStoreTest(unittest.TestCase):
             self.store.clear_user_command(
                 platform="aiocqhttp",
                 user_id="10001",
+                command="/sign",
+            )
+        )
+
+    def test_increment_hit_counts_repeated_blocks(self) -> None:
+        self.store.record_hit(
+            platform="aiocqhttp",
+            user_id="10001",
+            nickname="张三",
+            command="/sign",
+            pattern="您今天已经签到过了",
+            reply="✅ 您今天已经签到过了！",
+        )
+
+        first = self.store.increment_hit(
+            platform="aiocqhttp",
+            user_id="10001",
+            command="/sign",
+        )
+        second = self.store.increment_hit(
+            platform="aiocqhttp",
+            user_id="10001",
+            command="/sign",
+        )
+
+        self.assertEqual(2, first["hit_count"])
+        self.assertEqual(3, second["hit_count"])
+        self.assertIsNone(
+            self.store.increment_hit(
+                platform="aiocqhttp",
+                user_id="10002",
                 command="/sign",
             )
         )
@@ -399,6 +439,8 @@ class LimitFilterGatewayTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_first_reply_records_then_second_request_is_blocked(self) -> None:
         plugin = self.make_plugin()
+        # 这里只验证过滤池命中计数，关闭去重避免 3 秒内重复指令被静默丢弃。
+        plugin.config["dedupe_enabled"] = False
         event = FakeEvent()
         payload = {
             "message_type": "group",
@@ -414,6 +456,7 @@ class LimitFilterGatewayTest(unittest.IsolatedAsyncioTestCase):
             command="/sign",
         )
         self.assertIsNotNone(record)
+        self.assertEqual(1, record["hit_count"])
 
         plugin._send_reply.reset_mock()
         await plugin.on_qq_message(event)
@@ -423,6 +466,20 @@ class LimitFilterGatewayTest(unittest.IsolatedAsyncioTestCase):
         plugin._send_reply.assert_awaited_once()
         args = plugin._send_reply.await_args.args
         self.assertEqual("✅ 您今天已经签到过了！", args[1])
+        record = plugin._limit_filter_store.find_block(
+            platform="aiocqhttp",
+            user_id="10001",
+            command="/sign",
+        )
+        self.assertEqual(2, record["hit_count"])
+
+        await plugin.on_qq_message(event)
+        record = plugin._limit_filter_store.find_block(
+            platform="aiocqhttp",
+            user_id="10001",
+            command="/sign",
+        )
+        self.assertEqual(3, record["hit_count"])
 
     async def test_other_user_or_command_still_forwards(self) -> None:
         plugin = self.make_plugin()
@@ -449,6 +506,11 @@ class LimitFilterGatewayTest(unittest.IsolatedAsyncioTestCase):
     async def test_successful_reply_clears_stale_record(self) -> None:
         plugin = self.make_plugin()
         plugin._post_to_omnibot = AsyncMock(return_value=("✅ 签到成功", {}))
+        payload = {
+            "message_type": "group",
+            "group_id": "123456",
+            "user_id": "10001",
+        }
         plugin._limit_filter_store.record_hit(
             platform="aiocqhttp",
             user_id="10001",
@@ -459,14 +521,13 @@ class LimitFilterGatewayTest(unittest.IsolatedAsyncioTestCase):
         )
         event = FakeEvent()
 
-        await plugin._process_forward_item(
-            event,
-            {
-                "message_type": "group",
-                "group_id": "123456",
-                "user_id": "10001",
-            },
-        )
+        # 发送前复查命中过滤池：本地回放提示，不再请求站点。
+        await plugin._process_forward_item(event, payload)
+        plugin._post_to_omnibot.assert_not_awaited()
+        plugin._send_reply.assert_awaited_once()
+
+        # 站点明确返回成功时清除陈旧记录，允许后续再次转发。
+        plugin._observe_limit_reply(event, payload, "✅ 签到成功")
 
         self.assertIsNone(
             plugin._limit_filter_store.find_block(

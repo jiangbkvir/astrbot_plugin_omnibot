@@ -29,9 +29,31 @@
 `stop_event_after_forward=true`，插件会接管 QQ 消息；即使 OmniBot 超时或鉴权失败，
 也不会回落到 AstrBot 的 LLM 并弹出“未找到任何可用对话模型”。
 
-人一多时，所有 QQ 消息会先进入全局队列，由单个后台 worker 串行转发给 OmniBot
+人一多时，指令会先进入全局队列，由单个后台 worker 串行转发给 OmniBot
 （严格不并行），避免同时对服务器发起大量请求导致卡顿。队列默认长度 200，塞满时
-丢弃排队最旧的旧消息、优先响应最新指令；串行意味着排在队尾的消息其回复会有延迟。
+丢弃排队最旧的旧消息、优先响应最新指令；排队超过 `forward_queue_ttl_seconds`
+（默认 120 秒）的指令会在取到时直接本地丢弃并记录日志，避免执行严重过期的签到、
+下注或转账。worker 发送前还会复查日限过滤池，命中则直接回放缓存提示。
+
+## 本地门禁与去重
+
+OmniBot 只处理以 `/` 开头的指令和 `@成员 +金额` 的转账消息，其余消息会被它
+判为 `ignored_no_prefix`，但站点仍要完成鉴权、数据库预热和上下文构建。插件因此
+在入站就做门禁（`inbound_gate_enabled`，默认开启）：
+
+- 放行：`/` 开头的指令（包括 QQ 面板点击后自动补回斜杠的指令）、
+  `[CQ:at,qq=...] + 金额` 转账。
+- 拦截：普通聊天、图片、表情等，直接交给 AstrBot 本地 AI 或其他插件，
+  不请求 OmniBot，也不会被 `stop_event()` 吞掉。
+
+重复请求在插件端静默丢弃（`dedupe_enabled`，窗口 `dedupe_cooldown_seconds`
+默认 3 秒），与 OmniBot 的冷却语义一致：
+
+| 指令 | 去重键 | 说明 |
+| --- | --- | --- |
+| `/sign`、`/guess`、`/transfer` | 平台 + 用户 + 主指令 | 忽略参数，镜像站点冷却 |
+| `/bind`、`/unbind`、`/fl`、`/help`、`/me`、`/pool` | 平台 + 用户 + 主指令 + 参数 | 不同绑定密钥/参与码不会被误拦 |
+| `/lottery`、`/rp`、`/grab` | 不去重 | 抽奖和红包允许连续请求 |
 
 插件默认会把自己发送的回复和主动通知在 15 秒后撤回，避免指令结果长期刷屏。
 QQ 官方机器人群聊回复会引用触发消息，并在正文前显示发送人昵称；官方平台
@@ -60,6 +82,7 @@ OneBot（NapCat、LLOneBot、Lagrange）使用发送接口返回的真实 `messa
   避免误伤其他指令。
 - 记录按 `Asia/Shanghai` 自然日失效；指令恢复正常（返回非日限提示）时
   自动清除对应记录。
+- 记录次数为首次服务端日限提示与后续本地阻断的累计值。
 - 过滤规则可用 `limit_filter_patterns` 配置（每行一条），也可以在 AstrBot
   插件详情页打开「OmniBot 过滤池」可视化视图，动态增删规则、查看和删除
   按用户绑定的拦截记录，或按用户一键清空当前平台的全部拦截记录；清空后
@@ -146,15 +169,19 @@ astrbot_plugin_omnibot/
 | `qq_group_id_map` | `{}` | QQ 官方 `group_openid` 到 OmniBot 数字群号的映射 |
 | `command_panel_sync_enabled` | `true` | 自动同步 QQ 官方群指令面板 |
 | `command_panel_fallback_enabled` | `true` | OmniBot 指令清单接口不可用时，使用内置常用指令清单注册面板 |
-| `command_panel_sync_interval` | `300` | 指令面板同步间隔，最小 30 秒 |
+| `command_panel_sync_interval` | `1800` | 指令面板同步间隔，最小 1800 秒；清单 `revision` 未变化时跳过 QQ OpenAPI |
 | `command_panel_target_type` | `all` | `all` 全群生效，`specific` 仅指定群生效 |
 | `command_panel_group_ids` | `[]` | `specific` 模式的目标群，可填 openid 或映射中的数字群号 |
 | `command_panel_platform_id` | 空 | 多机器人时指定 AstrBot 的 QQ 官方平台 ID |
 | `command_panel_remark` | `OmniBot 自动同步指令面板` | 面板内部标识，不展示给群成员 |
 | `command_panel_max_items` | `20` | QQ 面板最多展示的指令数量 |
 | `forward_private` | `true` | 是否转发私聊 |
+| `inbound_gate_enabled` | `true` | 只转发 `/` 指令和 `@成员 +金额` 转账，普通消息交给本地 AI |
+| `dedupe_enabled` | `true` | 本地按 Omni 的 3 秒冷却语义静默丢弃重复指令 |
+| `dedupe_cooldown_seconds` | `3` | 重复请求去重窗口，`0` 表示关闭 |
 | `request_timeout` | `10` | 请求 OmniBot 的超时秒数 |
 | `forward_queue_size` | `200` | 全局消息队列长度：所有群/私聊消息由单个 worker 串行转发，避免并发刷爆服务器；队列满时丢弃最旧消息 |
+| `forward_queue_ttl_seconds` | `120` | 排队超过该时间后本地丢弃，不再请求 OmniBot；`0` 表示不限制 |
 | `stop_event_after_forward` | `true` | 进入转发流程后阻止 AstrBot 的 AI/其他插件处理，失败时也不回落到大模型 |
 | `reply_from_webhook_json` | `true` | 直接代发响应里的 `reply` |
 | `reply_prefix` | 空 | 代发回复统一前缀 |
@@ -218,14 +245,18 @@ OmniBot 的回复模板是 `────` 分隔线 + `键：值` 的纯文本�
     "QQ官方群openid": "数字群号"
   },
   "command_panel_sync_enabled": true,
-  "command_panel_sync_interval": 300,
+  "command_panel_sync_interval": 1800,
   "command_panel_target_type": "specific",
   "command_panel_group_ids": ["数字群号"],
   "command_panel_platform_id": "",
   "command_panel_remark": "OmniBot 自动同步指令面板",
   "command_panel_max_items": 20,
   "forward_private": true,
+  "inbound_gate_enabled": true,
+  "dedupe_enabled": true,
+  "dedupe_cooldown_seconds": 3,
   "request_timeout": 10,
+  "forward_queue_ttl_seconds": 120,
   "stop_event_after_forward": true,
   "reply_from_webhook_json": true,
   "auto_recall_enabled": true,
@@ -253,6 +284,10 @@ X-API-Key: qq_bot_secret
 5. 在 `specific` 模式下通过 `qq_group_id_map` 将数字群号反查为
    `group_openid`，再同步 `/v2/panels/{panel_id}/target`。
 
+同步间隔固定不小于 30 分钟（`command_panel_sync_interval` 默认 1800 秒）。
+插件会先比对清单 `revision`：未变化时直接跳过 QQ OpenAPI 的 token 获取、
+面板列表与详情查询，只有 revision 或本地面板配置变化时才完整同步；同时每 12 个
+周期强制完整核对一次，防止面板被外部删除后长期不修复。
 后台修改指令开关、别名或描述后，无需重启 AstrBot；插件会在下个同步周期
 自动更新 QQ 指令面板。QQ 官方只提供 `group_openid` 和 `member_openid`，
 群级映射由插件自动完成，不需要手动维护成员 openid 映射。

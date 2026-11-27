@@ -42,19 +42,26 @@ def normalize_text(text: Any) -> str:
     return _WORD_ONLY_RE.sub("", value)
 
 
-def extract_command_key(text: Any) -> str:
-    """提取规范化主命令，例如 ``/sign``、``/guess``。"""
+def split_command(text: Any) -> tuple[str, str]:
+    """返回 ``(规范化主命令, 去空白参数)``，例如 ``('/bind', 'abc123')``。"""
     value = str(text or "").strip()
     if not value:
-        return ""
-    for token in re.split(r"\s+", value):
+        return "", ""
+    tokens = [token for token in re.split(r"\s+", value) if token]
+    for index, token in enumerate(tokens):
         token = token.strip()
         if not token or token.startswith("[CQ:") or token.startswith("@"):
             continue
         token = token.strip(_COMMAND_EDGE_CHARS)
         if token:
-            return token.lower()
-    return ""
+            args = " ".join(tokens[index + 1 :])
+            return token.lower(), re.sub(r"\s+", "", args)
+    return "", ""
+
+
+def extract_command_key(text: Any) -> str:
+    """提取规范化主命令，例如 ``/sign``、``/guess``。"""
+    return split_command(text)[0]
 
 
 def _partial_ratio(needle: str, haystack: str) -> float:
@@ -287,6 +294,29 @@ class LimitFilterStore:
             return None
         if changed:
             self.save()
+        return dict(record)
+
+    def increment_hit(
+        self,
+        *,
+        platform: str,
+        user_id: str,
+        command: str,
+        now: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        user_id = str(user_id or "").strip()
+        command = str(command or "").strip().lower()
+        if not user_id or not command:
+            return None
+        changed = self._prune_locked(now=now)
+        key = record_key(platform, user_id, command)
+        record = self._records.get(key)
+        if record is None or record.get("date") != today_key(now):
+            if changed:
+                self.save()
+            return None
+        record["hit_count"] = int(record.get("hit_count") or 0) + 1
+        self.save()
         return dict(record)
 
     def clear_user_command(

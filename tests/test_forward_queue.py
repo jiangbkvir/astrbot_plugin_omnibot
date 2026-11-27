@@ -98,9 +98,67 @@ class ForwardQueueTest(unittest.IsolatedAsyncioTestCase):
 
         remaining = [plugin._forward_queue.get_nowait() for _ in range(3)]
         plugin._forward_queue.task_done()
-        remaining_user_ids = {ev.user_id for ev, _ in remaining}
+        remaining_user_ids = {item[0].user_id for item in remaining}
         self.assertEqual({"second", "third", "newest"}, remaining_user_ids)
         self.assertTrue(first.stopped)  # 队首旧消息已被丢弃并接管
+
+    async def test_expired_item_is_dropped_before_request(self) -> None:
+        plugin = self.dummy_plugin()
+        plugin.config["forward_queue_ttl_seconds"] = 1
+        event = FakeEvent("group", "slow")
+        posted: list[dict] = []
+
+        async def fake_post(payload: dict) -> tuple[str, dict]:
+            posted.append(payload)
+            return "", {}
+
+        plugin._post_to_omnibot = fake_post
+        await plugin._forward_queue.put(
+            (event, {"user_id": "slow", "message_type": "group"}, -10.0)
+        )
+
+        task = asyncio.create_task(plugin._run_forward_worker())
+        await asyncio.sleep(0.05)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+        self.assertEqual([], posted)
+        self.assertTrue(event.stopped)
+
+    async def test_queue_ttl_zero_disables_expiry(self) -> None:
+        plugin = self.dummy_plugin()
+        plugin.config["forward_queue_ttl_seconds"] = 0
+        self.assertFalse(plugin._forward_item_expired(-10.0))
+        self.assertFalse(plugin._forward_item_expired(None))
+
+    async def test_worker_rechecks_limit_filter_before_request(self) -> None:
+        plugin = self.dummy_plugin()
+        event = FakeEvent("group", "10001")
+        event.message_str = "/sign"
+        posted: list[dict] = []
+        replies: list[str] = []
+
+        async def fake_post(payload: dict) -> tuple[str, dict]:
+            posted.append(payload)
+            return "", {}
+
+        async def fake_send(event, text, is_group, user_id) -> None:
+            replies.append(text)
+
+        plugin._post_to_omnibot = fake_post
+        plugin._send_reply = fake_send
+        plugin._limit_block_for_event = lambda event, user_id: (
+            "/sign",
+            {"reply": "✅ 您今天已经签到过了！", "pattern": "今天已经签到过了"},
+        )
+
+        await plugin._process_forward_item(
+            event,
+            {"user_id": "10001", "message_type": "group"},
+        )
+
+        self.assertEqual([], posted)
+        self.assertEqual(["✅ 您今天已经签到过了！"], replies)
 
     async def test_worker_consumes_messages_serially(self) -> None:
         plugin = make_plugin(forward_queue_size=10)

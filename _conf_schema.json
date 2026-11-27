@@ -81,8 +81,8 @@
   "command_panel_sync_interval": {
     "description": "指令面板同步间隔（秒）",
     "type": "int",
-    "default": 300,
-    "hint": "最小 30 秒。后台修改指令开关、描述或别名后，插件会在下个同步周期自动更新 QQ 面板。"
+    "default": 1800,
+    "hint": "最小 1800 秒（30 分钟），即使填更小也按 1800 生效。插件会先比对 OmniBot 清单 revision，未变化时跳过 QQ OpenAPI 请求；后台修改指令后最迟在下一个周期更新 QQ 面板。"
   },
   "command_panel_target_type": {
     "description": "指令面板作用范围",
@@ -120,6 +120,24 @@
     "default": true,
     "hint": "是否把 QQ 私聊消息也转发给 OmniBot（绑定账号等操作通常在私聊进行）。"
   },
+  "inbound_gate_enabled": {
+    "description": "仅转发指令与转账消息",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，只有以 / 开头的指令和 @成员 +金额 的转账消息会请求 OmniBot；普通聊天、图片、表情等直接交给 AstrBot 本地 AI 处理，不再消耗站点资源。关闭后恢复为全量转发。"
+  },
+  "dedupe_enabled": {
+    "description": "启用本地重复请求去重",
+    "type": "bool",
+    "default": true,
+    "hint": "按 OmniBot 的 3 秒冷却语义在插件端静默丢弃重复指令：/sign、/guess、/transfer 按用户和主指令判断，/bind、/unbind、/fl、/help、/me、/pool 还会比较参数；/lottery、/rp、/grab 不参与去重，允许连点。"
+  },
+  "dedupe_cooldown_seconds": {
+    "description": "重复请求去重窗口（秒）",
+    "type": "int",
+    "default": 3,
+    "hint": "同一用户在该时间窗口内重复发送同一条指令时，插件直接静默丢弃，不回复也不请求 OmniBot。设为 0 关闭去重。"
+  },
   "request_timeout": {
     "description": "请求超时（秒）",
     "type": "int",
@@ -137,6 +155,12 @@
     "type": "int",
     "default": 200,
     "hint": "所有群/私聊消息统一排队，由单个 worker 串行转发给 OmniBot，避免人一多就并行刷爆服务器。队列塞满时丢弃最旧的排队消息，以优先响应最新指令。数值越大越不容易丢消息，但排队延迟越高。"
+  },
+  "forward_queue_ttl_seconds": {
+    "description": "队列最长等待（秒）",
+    "type": "int",
+    "default": 120,
+    "hint": "消息在队列中等待超过该时间后，worker 取到时直接本地丢弃并记录日志，不再请求 OmniBot，避免执行严重过期的签到、下注或转账。设为 0 表示不限制。"
   },
   "reply_from_webhook_json": {
     "description": "直接使用 webhook 响应的回复",
