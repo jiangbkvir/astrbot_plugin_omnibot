@@ -307,6 +307,77 @@ class AutoRecallTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1, len(plugin._recall_tasks))
         await plugin._stop_auto_recall_tasks()
 
+    async def test_qq_official_session_prefers_newly_changed_cache_key(self):
+        plugin = self.make_plugin(auto_recall_delay_seconds=30)
+        bot = FakeOfficialBot()
+        platform = FakePlatform("qq_official", bot)
+        platform._session_last_message_id = {
+            "PREFIX_OPENID": "INBOUND-ID",
+        }
+        platform._session_scene = {"PREFIX_OPENID": "group"}
+        plugin.context = FakeContext([platform])
+        session = FakeSession(
+            "PREFIX_OPENID",
+            OMNIBOT.MessageType.GROUP_MESSAGE,
+        )
+        chain = OMNIBOT.MessageChain([OMNIBOT.Comp.Plain(text="开奖结果")])
+
+        async def fake_context_send(session_arg, chain_arg) -> None:
+            plugin.context.session_sends += 1
+            # QQ 官方适配器发送时会用 rsplit("_") 后的 session_id。
+            platform._session_last_message_id["OPENID"] = "OUTBOUND-ID"
+
+        plugin.context.send_message = fake_context_send
+        sent, message_id = await plugin._send_session_chain(session, chain)
+
+        self.assertTrue(sent)
+        self.assertEqual("OUTBOUND-ID", message_id)
+        self.assertEqual(1, len(plugin._recall_tasks))
+        await plugin._stop_auto_recall_tasks()
+
+    async def test_qq_official_recall_uses_short_session_id(self):
+        plugin = self.make_plugin(auto_recall_delay_seconds=30)
+        bot = FakeOfficialBot()
+        platform = FakePlatform("qq_official", bot)
+        platform._session_last_message_id = {"OPENID": "OUTBOUND-ID"}
+        platform._session_scene = {"OPENID": "group"}
+        session = FakeSession(
+            "PREFIX_OPENID",
+            OMNIBOT.MessageType.GROUP_MESSAGE,
+        )
+
+        target = plugin._recall_target_for_session(
+            session, platform, "OUTBOUND-ID"
+        )
+
+        self.assertIsNotNone(target)
+        self.assertEqual("OPENID", target.session_id)
+        self.assertEqual("group", target.scene)
+
+    async def test_qq_official_session_without_new_id_warns_once(self):
+        plugin = self.make_plugin(auto_recall_delay_seconds=30)
+        bot = FakeOfficialBot()
+        platform = FakePlatform("qq_official", bot)
+        plugin.context = FakeContext([platform])
+        session = FakeSession(
+            "GROUP_OPENID",
+            OMNIBOT.MessageType.GROUP_MESSAGE,
+        )
+        chain = OMNIBOT.MessageChain([OMNIBOT.Comp.Plain(text="开奖结果")])
+
+        sent, message_id = await plugin._send_session_chain(session, chain)
+        await plugin._send_session_chain(session, chain)
+
+        self.assertTrue(sent)
+        self.assertEqual("", message_id)
+        self.assertEqual(set(), plugin._recall_tasks)
+        warnings = [
+            message
+            for level, message in plugin.logger.messages
+            if level == "warning" and "未取得 message_id" in message
+        ]
+        self.assertEqual(1, len(warnings))
+
     async def test_disabled_recall_does_not_create_task(self):
         plugin = self.make_plugin(auto_recall_enabled=False)
         target = OMNIBOT.RecallTarget(

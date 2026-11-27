@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>OmniBot 过滤池</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <header class="page-head">
+      <div>
+        <h1>OmniBot 过滤池</h1>
+        <p class="sub">
+          命中日限提示后，按「用户 + 指令」在 AstrBot 插件端阻断，不再请求 OmniBot。
+        </p>
+      </div>
+      <button id="refresh" class="ghost" type="button">刷新</button>
+    </header>
+
+    <p id="status" class="status" hidden></p>
+
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>匹配规则</h2>
+          <p class="hint">
+            每行一条规则，模糊匹配 OmniBot 的回复文本；至少 4 个字。
+          </p>
+        </div>
+        <div class="actions">
+          <button id="add-rule" class="ghost" type="button">添加一行</button>
+          <button id="save-rules" type="button">保存规则</button>
+        </div>
+      </div>
+      <div id="rules" class="rules"></div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>拦截记录</h2>
+          <p class="hint">
+            按 Asia/Shanghai 自然日失效。每行绑定一个用户和一条指令。
+          </p>
+        </div>
+        <div class="actions">
+          <span id="count" class="count"></span>
+          <button id="clear-records" class="danger" type="button">
+            清空全部
+          </button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>用户</th>
+              <th>用户 ID</th>
+              <th>指令</th>
+              <th>命中规则</th>
+              <th>日期</th>
+              <th>次数</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody id="records"></tbody>
+        </table>
+        <p id="empty" class="empty" hidden>今天还没有命中记录。</p>
+      </div>
+    </section>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

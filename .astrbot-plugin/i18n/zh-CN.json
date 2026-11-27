@@ -1,0 +1,8 @@
+{
+  "views": {
+    "limit-filter": {
+      "title": "OmniBot 过滤池",
+      "description": "查看模糊匹配规则，以及按用户和指令绑定的当日拦截记录。"
+    }
+  }
+}

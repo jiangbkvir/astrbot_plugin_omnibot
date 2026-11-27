@@ -1,0 +1,402 @@
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+
+PLUGIN_MAIN = Path(__file__).resolve().parents[1] / "main.py"
+SPEC = importlib.util.spec_from_file_location("omnibot_plugin_limit_filter_test", PLUGIN_MAIN)
+assert SPEC is not None and SPEC.loader is not None
+OMNIBOT = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(OMNIBOT)
+
+import limit_filter  # noqa: E402
+
+
+class FakeLogger:
+    def __init__(self) -> None:
+        self.messages: list[tuple[str, str]] = []
+
+    def info(self, message: str, *args) -> None:
+        self.messages.append(("info", message % args if args else message))
+
+    def warning(self, message: str, *args) -> None:
+        self.messages.append(("warning", message % args if args else message))
+
+    def error(self, message: str, *args) -> None:
+        self.messages.append(("error", message % args if args else message))
+
+
+class LimitFilterMatchTest(unittest.TestCase):
+    def test_normalizes_emoji_fullwidth_and_punctuation(self) -> None:
+        self.assertEqual(
+            "您今天已经签到过了",
+            limit_filter.normalize_text("✅ 您今天已经签到过了！"),
+        )
+        self.assertEqual(
+            "todayisdone",
+            limit_filter.normalize_text("ＴＯＤＡＹ　is-done!"),
+        )
+
+    def test_matches_rewritten_reply_by_similarity(self) -> None:
+        pattern = limit_filter.match_limit_pattern(
+            "抱歉，您今天已经签到过了，明天再来吧～",
+            ["您今天已经签到过了"],
+            76,
+        )
+        self.assertEqual("您今天已经签到过了", pattern)
+
+    def test_matches_contains_even_below_similarity_threshold(self) -> None:
+        pattern = limit_filter.match_limit_pattern(
+            "====\n今日已签到\n====",
+            ["今日已签到"],
+            100,
+        )
+        self.assertEqual("今日已签到", pattern)
+
+    def test_ignores_too_short_rule(self) -> None:
+        self.assertIsNone(
+            limit_filter.match_limit_pattern("今天已经签到过了", ["签到"], 0)
+        )
+
+    def test_extracts_main_command(self) -> None:
+        self.assertEqual("/sign", limit_filter.extract_command_key("/sign"))
+        self.assertEqual(
+            "/guess",
+            limit_filter.extract_command_key("/guess 大 100"),
+        )
+        self.assertEqual(
+            "/sign",
+            limit_filter.extract_command_key("[CQ:at,qq=999] /sign"),
+        )
+        self.assertEqual("", limit_filter.extract_command_key("   "))
+
+
+class LimitFilterStoreTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.path = Path(self.tempdir.name) / "limit_filter.json"
+        self.store = limit_filter.LimitFilterStore(self.path)
+
+    def tearDown(self) -> None:
+        self.tempdir.cleanup()
+
+    def test_default_rules_cover_sign_and_daily_limits(self) -> None:
+        rules = self.store.rules
+        self.assertIn("您今天已经签到过了", rules)
+        self.assertIn("今日已签到", rules)
+        self.assertIn("今天最多可抽奖", rules)
+
+    def test_record_then_find_block_for_same_user_and_command(self) -> None:
+        record = self.store.record_hit(
+            platform="aiocqhttp",
+            user_id="10001",
+            nickname="张三",
+            command="/sign",
+            pattern="您今天已经签到过了",
+            reply="✅ 您今天已经签到过了！",
+        )
+
+        self.assertIsNotNone(record)
+        found = self.store.find_block(
+            platform="aiocqhttp",
+            user_id="10001",
+            command="/sign",
+        )
+        self.assertIsNotNone(found)
+        self.assertEqual("张三", found["nickname"])
+        self.assertEqual("✅ 您今天已经签到过了！", found["reply"])
+
+    def test_different_user_or_command_is_not_blocked(self) -> None:
+        self.store.record_hit(
+            platform="aiocqhttp",
+            user_id="10001",
+            nickname="张三",
+            command="/sign",
+            pattern="您今天已经签到过了",
+            reply="✅ 您今天已经签到过了！",
+        )
+
+        self.assertIsNone(
+            self.store.find_block(
+                platform="aiocqhttp",
+                user_id="10002",
+                command="/sign",
+            )
+        )
+        self.assertIsNone(
+            self.store.find_block(
+                platform="aiocqhttp",
+                user_id="10001",
+                command="/lottery",
+            )
+        )
+
+    def test_expired_natural_day_record_is_removed(self) -> None:
+        self.store.record_hit(
+            platform="aiocqhttp",
+            user_id="10001",
+            nickname="张三",
+            command="/sign",
+            pattern="您今天已经签到过了",
+            reply="✅ 您今天已经签到过了！",
+        )
+        key = limit_filter.record_key("aiocqhttp", "10001", "/sign")
+        self.store._records[key]["date"] = "2000-01-01"
+
+        self.assertIsNone(
+            self.store.find_block(
+                platform="aiocqhttp",
+                user_id="10001",
+                command="/sign",
+            )
+        )
+        self.assertNotIn(key, self.store._records)
+
+    def test_clear_user_command_removes_record(self) -> None:
+        self.store.record_hit(
+            platform="aiocqhttp",
+            user_id="10001",
+            nickname="张三",
+            command="/sign",
+            pattern="您今天已经签到过了",
+            reply="✅ 您今天已经签到过了！",
+        )
+
+        self.assertTrue(
+            self.store.clear_user_command(
+                platform="aiocqhttp",
+                user_id="10001",
+                command="/sign",
+            )
+        )
+        self.assertFalse(
+            self.store.clear_user_command(
+                platform="aiocqhttp",
+                user_id="10001",
+                command="/sign",
+            )
+        )
+
+    def test_state_is_persisted_and_reloaded(self) -> None:
+        self.store.set_rules(["您今天已经签到过了", "今日可玩次数已用完"])
+        self.store.record_hit(
+            platform="qq_official",
+            user_id="OPENID",
+            nickname="李四",
+            command="/sign",
+            pattern="您今天已经签到过了",
+            reply="✅ 您今天已经签到过了！",
+        )
+
+        reloaded = limit_filter.LimitFilterStore(self.path)
+        self.assertEqual(
+            ["您今天已经签到过了", "今日可玩次数已用完"],
+            reloaded.rules,
+        )
+        record = reloaded.find_block(
+            platform="qq_official",
+            user_id="OPENID",
+            command="/sign",
+        )
+        self.assertIsNotNone(record)
+        self.assertEqual("李四", record["nickname"])
+
+    def test_corrupt_file_is_backed_up_and_defaults_restored(self) -> None:
+        self.path.write_text("{not-json", encoding="utf-8")
+
+        store = limit_filter.LimitFilterStore(self.path)
+
+        self.assertEqual(
+            list(limit_filter.DEFAULT_PATTERNS),
+            store.rules,
+        )
+        self.assertTrue(
+            self.path.with_suffix(self.path.suffix + ".corrupt").exists()
+        )
+
+    def test_rules_reject_short_entries_and_duplicates(self) -> None:
+        saved = self.store.set_rules(["签到", "今日已签到", "今日已签到"])
+        self.assertEqual(["今日已签到"], saved)
+
+
+class FakeSession:
+    def __init__(self) -> None:
+        self.session_id = "123456"
+        self.message_type = OMNIBOT.MessageType.GROUP_MESSAGE
+        self.platform_id = "bot-1"
+
+
+class FakeEvent:
+    def __init__(self, user_id: str = "10001", message: str = "/sign") -> None:
+        self.message_str = message
+        self.message_obj = SimpleNamespace(
+            group_id="123456",
+            message_id="msg-1",
+            raw_message=None,
+            sender=SimpleNamespace(name="张三"),
+        )
+        self.session = FakeSession()
+        self.stopped = False
+
+    def get_message_type(self):
+        return OMNIBOT.MessageType.GROUP_MESSAGE
+
+    def get_platform_name(self) -> str:
+        return "aiocqhttp"
+
+    def get_group_id(self) -> str:
+        return "123456"
+
+    def get_sender_id(self) -> str:
+        return "10001"
+
+    def get_sender_name(self) -> str:
+        return "张三"
+
+    def get_self_id(self) -> str:
+        return "999"
+
+    def stop_event(self) -> None:
+        self.stopped = True
+
+
+class LimitFilterGatewayTest(unittest.IsolatedAsyncioTestCase):
+    def make_plugin(self):
+        plugin = object.__new__(OMNIBOT.OmniBotGateway)
+        plugin.config = {
+            "enabled": True,
+            "forward_to_omnibot": True,
+            "forward_private": True,
+            "site_url": "https://example.test",
+            "omnibot_site_url": "https://example.test",
+            "qq_bot_secret": "{{SECRET_zhh6ndfn}}",
+            "limit_filter_enabled": True,
+            "log_all_messages": False,
+            "stop_event_after_forward": True,
+        }
+        plugin.logger = FakeLogger()
+        plugin._limit_filter_store = limit_filter.LimitFilterStore(
+            Path(tempfile.mkdtemp()) / "limit_filter.json"
+        )
+        plugin._session_by_group = {}
+        plugin._session_by_user = {}
+        plugin._session_seen_at = {}
+        plugin._recall_tasks = set()
+        plugin._recall_warnings = set()
+        plugin._forward_queue = asyncio.Queue()
+        plugin._build_raw_message = lambda event: "[CQ:at,qq=999] /sign"
+        plugin._send_reply = AsyncMock()
+        plugin._enqueue_forward = Mock(return_value=True)
+        plugin._post_to_omnibot = AsyncMock(
+            return_value=("✅ 您今天已经签到过了！", {})
+        )
+        plugin._register_guess_result_watch = Mock()
+        return plugin
+
+    async def test_first_reply_records_then_second_request_is_blocked(self) -> None:
+        plugin = self.make_plugin()
+        event = FakeEvent()
+        payload = {
+            "message_type": "group",
+            "group_id": "123456",
+            "user_id": "10001",
+        }
+
+        await plugin._process_forward_item(event, payload)
+        self.assertEqual(1, plugin._post_to_omnibot.await_count)
+        record = plugin._limit_filter_store.find_block(
+            platform="aiocqhttp",
+            user_id="10001",
+            command="/sign",
+        )
+        self.assertIsNotNone(record)
+
+        plugin._send_reply.reset_mock()
+        await plugin.on_qq_message(event)
+
+        self.assertTrue(event.stopped)
+        plugin._enqueue_forward.assert_not_called()
+        plugin._send_reply.assert_awaited_once()
+        args = plugin._send_reply.await_args.args
+        self.assertEqual("✅ 您今天已经签到过了！", args[1])
+
+    async def test_other_user_or_command_still_forwards(self) -> None:
+        plugin = self.make_plugin()
+        plugin._limit_filter_store.record_hit(
+            platform="aiocqhttp",
+            user_id="10001",
+            nickname="张三",
+            command="/sign",
+            pattern="您今天已经签到过了",
+            reply="✅ 您今天已经签到过了！",
+        )
+
+        other_command = FakeEvent(message="/lottery")
+        await plugin.on_qq_message(other_command)
+        self.assertFalse(other_command.stopped)
+        plugin._enqueue_forward.assert_called_once()
+
+        plugin._enqueue_forward.reset_mock()
+        other_user = FakeEvent()
+        other_user.get_sender_id = lambda: "10002"  # type: ignore[method-assign]
+        await plugin.on_qq_message(other_user)
+        plugin._enqueue_forward.assert_called_once()
+
+    async def test_successful_reply_clears_stale_record(self) -> None:
+        plugin = self.make_plugin()
+        plugin._post_to_omnibot = AsyncMock(return_value=("✅ 签到成功", {}))
+        plugin._limit_filter_store.record_hit(
+            platform="aiocqhttp",
+            user_id="10001",
+            nickname="张三",
+            command="/sign",
+            pattern="您今天已经签到过了",
+            reply="✅ 您今天已经签到过了！",
+        )
+        event = FakeEvent()
+
+        await plugin._process_forward_item(
+            event,
+            {
+                "message_type": "group",
+                "group_id": "123456",
+                "user_id": "10001",
+            },
+        )
+
+        self.assertIsNone(
+            plugin._limit_filter_store.find_block(
+                platform="aiocqhttp",
+                user_id="10001",
+                command="/sign",
+            )
+        )
+
+    async def test_disabled_filter_never_blocks(self) -> None:
+        plugin = self.make_plugin()
+        plugin.config["limit_filter_enabled"] = False
+        plugin._limit_filter_store.record_hit(
+            platform="aiocqhttp",
+            user_id="10001",
+            nickname="张三",
+            command="/sign",
+            pattern="您今天已经签到过了",
+            reply="✅ 您今天已经签到过了！",
+        )
+
+        event = FakeEvent()
+        await plugin.on_qq_message(event)
+
+        self.assertFalse(event.stopped)
+        plugin._enqueue_forward.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

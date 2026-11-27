@@ -168,6 +168,31 @@
     "default": true,
     "hint": "开启后，群聊中机器人回复成功发送并完成自动撤回时，把触发这次回复的用户指令消息一起撤回。仅群聊生效，私聊无法撤回对方消息。OneBot 需要机器人具备群管理权限；QQ 官方群聊需要机器人为管理员，且只能撤回 2 分钟内的普通群成员消息。撤回失败只记录一次警告。"
   },
+  "limit_filter_enabled": {
+    "description": "启用日限指令本地阻断",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，OmniBot 返回“今天已经签到过了”等日限提示时，插件会按用户和指令记录；当天同一用户再次发送同一指令时直接在插件端回放提示，不再请求 OmniBot。记录按 Asia/Shanghai 自然日失效。"
+  },
+  "limit_filter_patterns": {
+    "description": "日限提示过滤池",
+    "type": "list",
+    "default": [
+      "您今天已经签到过了",
+      "今日已签到",
+      "今天最多可抽奖",
+      "今日可玩次数已用完",
+      "今天已经领满红包",
+      "您今天发红包次数已达上限"
+    ],
+    "hint": "每行一条模糊匹配规则。插件会先去掉 emoji、空白和标点，再做包含匹配与相似度匹配；命中后记录该用户和指令。也可以在插件可视化视图里动态增删规则。"
+  },
+  "limit_filter_similarity": {
+    "description": "过滤池模糊匹配阈值",
+    "type": "int",
+    "default": 76,
+    "hint": "0 到 100，默认 76。数值越低越容易命中，但误伤风险越高；规则文本被回复完整包含时不需要达到该阈值。"
+  },
   "reply_markdown_enabled": {
     "description": "把 OmniBot 回复解析为 Markdown",
     "type": "bool",

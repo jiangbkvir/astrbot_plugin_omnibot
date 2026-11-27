@@ -46,10 +46,29 @@ OneBot（NapCat、LLOneBot、Lagrange）使用发送接口返回的真实 `messa
 机器人为管理员，且只能撤回 2 分钟内的普通群成员消息，超出窗口或权限不足时
 只记录一次警告。
 
+## 日限指令过滤池
+
+签到、抽奖、红包、老虎机等指令每天有次数限制。OmniBot 返回
+“您今天已经签到过了”这类提示后，插件会把 **平台 + 用户 + 指令 + 当天回复**
+写入过滤池；当天该用户再发同一指令时，插件直接回放上次提示并撤回消息，
+不再请求 OmniBot，避免站点重复处理。
+
+- 模糊匹配只作用于 OmniBot 的回复文本：先去掉 emoji、空白、标点并统一
+  全半角，再做包含匹配与局部相似度匹配，阈值由 `limit_filter_similarity`
+  控制（默认 76）。
+- 指令本身使用规范化主命令比较，例如 `/guess 大 100` 记为 `/guess`，
+  避免误伤其他指令。
+- 记录按 `Asia/Shanghai` 自然日失效；指令恢复正常（返回非日限提示）时
+  自动清除对应记录。
+- 过滤规则可用 `limit_filter_patterns` 配置（每行一条），也可以在 AstrBot
+  插件详情页打开「OmniBot 过滤池」可视化视图，动态增删规则、查看和删除
+  按用户绑定的拦截记录。
+
 只有需要站内信、后台通知等无入站触发场景时，才开启
 `outbound_gateway_enabled`。此时插件通过 aiohttp 单独监听端口，默认 `8080`，
-与 OmniBot `qq_bot_api_base` 的默认值一致。没有使用 AstrBot 的 Dashboard
-Web API，避免把安装/卸载插件的高权限 API Key 交给 OmniBot。
+与 OmniBot `qq_bot_api_base` 的默认值一致。OmniBot 出站回调不依赖 AstrBot
+Dashboard Web API，避免把安装/卸载插件的高权限 API Key 交给 OmniBot；
+过滤池可视化视图只通过 `context.register_web_api` 提供给 WebUI 自身使用。
 
 ## 安全边界
 

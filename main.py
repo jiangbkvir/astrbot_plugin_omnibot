@@ -26,8 +26,10 @@ import asyncio
 import hmac
 import json
 import re
+import sys
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import aiohttp
@@ -37,6 +39,30 @@ from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.platform import MessageType
 from astrbot.api.star import Context, Star
 
+try:  # AstrBot 以包方式加载插件时使用相对导入。
+    from .limit_filter import (
+        DEFAULT_PATTERNS,
+        DEFAULT_SIMILARITY,
+        LimitFilterStore,
+        extract_command_key,
+    )
+except ImportError:  # 测试或脚本方式直接加载 main.py 时回退到同级模块。
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from limit_filter import (  # type: ignore[no-redef]
+        DEFAULT_PATTERNS,
+        DEFAULT_SIMILARITY,
+        LimitFilterStore,
+        extract_command_key,
+    )
+
+try:
+    from astrbot.api.web import error_response, json_response, request as web_request
+except ImportError:  # AstrBot 版本较旧时不注册可视化视图 API。
+    error_response = None
+    json_response = None
+    web_request = None
+
+PLUGIN_NAME = "astrbot_plugin_omnibot"
 MAX_SESSION_CACHE = 2000
 MAX_PRINT_CHARS = 2000
 DEFAULT_GATEWAY_PORT = 8080
@@ -606,6 +632,9 @@ class OmniBotGateway(Star):
             1, _as_int(self.config.get("forward_queue_size"), DEFAULT_FORWARD_QUEUE_SIZE)
         )
 
+        self._limit_filter_store: LimitFilterStore | None = None
+        self._register_limit_filter_web_apis()
+
         if self.outbound_gateway_enabled:
             try:
                 asyncio.get_running_loop().create_task(self._ensure_gateway_started())
@@ -703,6 +732,23 @@ class OmniBotGateway(Star):
     @property
     def auto_recall_user_message(self) -> bool:
         return _as_bool(self.config.get("auto_recall_user_message"), True)
+
+    @property
+    def limit_filter_enabled(self) -> bool:
+        return _as_bool(self.config.get("limit_filter_enabled"), True)
+
+    @property
+    def limit_filter_patterns(self) -> list[str]:
+        configured = _as_str_list(self.config.get("limit_filter_patterns"))
+        return configured or list(DEFAULT_PATTERNS)
+
+    @property
+    def limit_filter_similarity(self) -> int:
+        value = _as_int(
+            self.config.get("limit_filter_similarity"),
+            DEFAULT_SIMILARITY,
+        )
+        return max(0, min(value, 100))
 
     @property
     def reply_markdown_enabled(self) -> bool:
@@ -834,6 +880,192 @@ class OmniBotGateway(Star):
             if group_number == group_id:
                 return group_openid
         return group_id
+
+    # ------------------------------------------------------------------
+    # 日限指令过滤池：模糊匹配 OmniBot 回复，命中后按用户+指令本地阻断
+    # ------------------------------------------------------------------
+    def _limit_filter_data_path(self) -> Path:
+        try:
+            from astrbot.core.utils.astrbot_path import (
+                get_astrbot_plugin_data_path,
+            )
+
+            base = Path(get_astrbot_plugin_data_path())
+            if base.name != PLUGIN_NAME:
+                base = base / PLUGIN_NAME
+            return base / "limit_filter.json"
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from astrbot.api.star import StarTools
+
+            return Path(StarTools.get_data_dir(PLUGIN_NAME)) / "limit_filter.json"
+        except Exception:  # noqa: BLE001
+            pass
+        return Path(__file__).resolve().parent / "data" / "limit_filter.json"
+
+    def _get_limit_filter_store(self) -> LimitFilterStore:
+        store = getattr(self, "_limit_filter_store", None)
+        if store is None:
+            store = LimitFilterStore(
+                self._limit_filter_data_path(),
+                patterns=self.limit_filter_patterns,
+                similarity=self.limit_filter_similarity,
+            )
+            self._limit_filter_store = store
+        return store
+
+    def _register_limit_filter_web_apis(self) -> None:
+        register = getattr(self.context, "register_web_api", None)
+        if (
+            not callable(register)
+            or json_response is None
+            or error_response is None
+            or web_request is None
+        ):
+            return
+        routes = (
+            (
+                "/limit-filter/state",
+                self._web_limit_filter_state,
+                ["GET"],
+                "OmniBot 过滤池状态",
+            ),
+            (
+                "/limit-filter/rules/save",
+                self._web_limit_filter_save_rules,
+                ["POST"],
+                "保存 OmniBot 过滤规则",
+            ),
+            (
+                "/limit-filter/records/delete",
+                self._web_limit_filter_delete_record,
+                ["POST"],
+                "删除 OmniBot 过滤记录",
+            ),
+            (
+                "/limit-filter/records/clear",
+                self._web_limit_filter_clear_records,
+                ["POST"],
+                "清空 OmniBot 过滤记录",
+            ),
+        )
+        for route, handler, methods, description in routes:
+            try:
+                register(
+                    f"/{PLUGIN_NAME}{route}",
+                    handler,
+                    methods,
+                    description,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self.logger.warning(
+                    "注册过滤池页面接口失败：%s（%s）", route, exc
+                )
+
+    async def _web_limit_filter_state(self):
+        return json_response(self._get_limit_filter_store().to_state())
+
+    async def _web_limit_filter_save_rules(self):
+        payload = await web_request.json(default={})
+        rules = payload.get("rules") if isinstance(payload, dict) else None
+        if not isinstance(rules, list):
+            return error_response("rules must be a list")
+        saved = self._get_limit_filter_store().set_rules(rules)
+        return json_response({"rules": saved})
+
+    async def _web_limit_filter_delete_record(self):
+        payload = await web_request.json(default={})
+        key = _as_str(payload.get("key")).strip() if isinstance(payload, dict) else ""
+        if not key:
+            return error_response("key is required")
+        return json_response(
+            {"deleted": self._get_limit_filter_store().delete(key)}
+        )
+
+    async def _web_limit_filter_clear_records(self):
+        return json_response(
+            {"cleared": self._get_limit_filter_store().clear()}
+        )
+
+    @staticmethod
+    def _sender_display_name(event: AstrMessageEvent) -> str:
+        try:
+            name = _as_str(event.get_sender_name()).strip()
+        except Exception:  # noqa: BLE001
+            name = ""
+        if not name:
+            sender = getattr(event.message_obj, "sender", None)
+            name = _as_str(getattr(sender, "name", "")).strip()
+        name = re.sub(r"\s+", " ", name)
+        return _truncate_qq_text(name, 32)
+
+    def _limit_block_for_event(
+        self,
+        event: AstrMessageEvent,
+        user_id: str,
+    ) -> tuple[str, dict[str, Any]] | None:
+        if not self.limit_filter_enabled:
+            return None
+        command = extract_command_key(getattr(event, "message_str", ""))
+        if not command:
+            return None
+        platform = _as_str(event.get_platform_name()).strip().lower()
+        record = self._get_limit_filter_store().find_block(
+            platform=platform,
+            user_id=user_id,
+            command=command,
+        )
+        if record is None:
+            return None
+        return command, record
+
+    def _observe_limit_reply(
+        self,
+        event: AstrMessageEvent,
+        payload: dict[str, Any],
+        reply_text: str,
+    ) -> None:
+        if not self.limit_filter_enabled:
+            return
+        command = extract_command_key(getattr(event, "message_str", ""))
+        if not command:
+            return
+        platform = _as_str(event.get_platform_name()).strip().lower()
+        user_id = (
+            _as_str(payload.get("user_id")).strip()
+            or _as_str(event.get_sender_id()).strip()
+        )
+        if not user_id:
+            return
+        store = self._get_limit_filter_store()
+        pattern = store.match(reply_text)
+        if pattern:
+            store.record_hit(
+                platform=platform,
+                user_id=user_id,
+                nickname=self._sender_display_name(event),
+                command=command,
+                pattern=pattern,
+                reply=reply_text,
+            )
+            self.logger.info(
+                "过滤池已记录日限指令：user=%s command=%s rule=%s",
+                user_id,
+                command,
+                pattern,
+            )
+            return
+        if store.clear_user_command(
+            platform=platform,
+            user_id=user_id,
+            command=command,
+        ):
+            self.logger.info(
+                "过滤池已清除恢复正常的指令：user=%s command=%s",
+                user_id,
+                command,
+            )
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -1209,7 +1441,21 @@ class OmniBotGateway(Star):
             )
 
         scene_map = getattr(platform, "_session_scene", {})
+        message_id_cache = getattr(platform, "_session_last_message_id", {})
         scene = _as_str(scene_map.get(session_id, "")).strip().lower()
+        short_session_id = session_id.rsplit("_", 1)[-1]
+        if (
+            is_group
+            and short_session_id != session_id
+            and (
+                short_session_id in scene_map
+                or short_session_id in message_id_cache
+            )
+        ):
+            # QQ 官方适配器发送时会用 rsplit("_") 后的 session_id，
+            # 撤回也必须使用同一个 openid，否则接口会返回 404。
+            session_id = short_session_id
+            scene = _as_str(scene_map.get(session_id, "")).strip().lower()
         if not scene:
             scene = "group" if is_group else "c2c"
         if scene == "friend":
@@ -1234,14 +1480,29 @@ class OmniBotGateway(Star):
         return target
 
     @staticmethod
-    def _platform_message_cache_id(platform: Any, session_id: str) -> str:
+    def _changed_session_message_id(
+        platform: Any,
+        session_id: str,
+        previous: dict[str, str],
+    ) -> str:
+        """返回本次发送后新增或变化的 message_id。
+
+        QQ 官方适配器在入站时会把 message_id 记到原始 session_id，
+        主动发送时又可能记到 rsplit("_") 后的 session_id。两个 key
+        同时存在时不能只读第一个 key，否则会拿到入站旧 ID，导致
+        自动撤回因为 message_id 没变化而被跳过。
+        """
         cache = getattr(platform, "_session_last_message_id", None)
         if not isinstance(cache, dict):
             return ""
         candidates = [session_id, session_id.rsplit("_", 1)[-1]]
         for key in candidates:
             value = _as_str(cache.get(key)).strip()
-            if value:
+            if value and value != _as_str(previous.get(key)).strip():
+                return value
+        for key, raw in cache.items():
+            value = _as_str(raw).strip()
+            if value and value != _as_str(previous.get(key)).strip():
                 return value
         return ""
 
@@ -1326,17 +1587,29 @@ class OmniBotGateway(Star):
             )
             return True, message_id
 
-        previous_id = (
-            self._platform_message_cache_id(platform, session_id)
-            if platform is not None
-            else ""
-        )
+        previous_ids: dict[str, str] = {}
+        if platform is not None:
+            cache = getattr(platform, "_session_last_message_id", None)
+            if isinstance(cache, dict):
+                previous_ids = {
+                    key: _as_str(value) for key, value in cache.items()
+                }
         await self.context.send_message(session, chain)
         message_id = ""
         if platform is not None:
-            current_id = self._platform_message_cache_id(platform, session_id)
-            if current_id and current_id != previous_id:
-                message_id = current_id
+            message_id = self._changed_session_message_id(
+                platform, session_id, previous_ids
+            )
+        if not message_id:
+            warn_key = f"{platform_name or 'unknown'}:no-message-id"
+            if warn_key not in self._recall_warnings:
+                self._recall_warnings.add(warn_key)
+                self.logger.warning(
+                    "[自动撤回] 主动发送成功但未取得 message_id，"
+                    "本次无法撤回：platform=%s session=%s",
+                    platform_name or "-",
+                    session_id,
+                )
         self._schedule_message_recall(
             self._recall_target_for_session(session, platform, message_id)
         )
@@ -2001,6 +2274,21 @@ class OmniBotGateway(Star):
             )
             return
 
+        blocked = self._limit_block_for_event(event, sender_openid)
+        if blocked is not None:
+            command, record = blocked
+            cached_reply = _as_str(record.get("reply")).strip()
+            if cached_reply:
+                self.logger.info(
+                    "过滤池命中，已在插件端阻断：user=%s command=%s rule=%s",
+                    user_id,
+                    command,
+                    _as_str(record.get("pattern")).strip() or "-",
+                )
+                event.stop_event()
+                await self._send_reply(event, cached_reply, is_group, user_id)
+                return
+
         self.logger.info(
             "OmniBot 网关命中：type=%s group=%s omnibot_group=%s user=%s",
             "group" if is_group else "private",
@@ -2126,6 +2414,7 @@ class OmniBotGateway(Star):
             bool(reply_text),
         )
         if reply_text:
+            self._observe_limit_reply(event, payload, reply_text)
             await self._send_reply(
                 event,
                 reply_text,
