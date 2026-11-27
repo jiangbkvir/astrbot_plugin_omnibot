@@ -160,6 +160,10 @@ _TRANSFER_CQ_RE = re.compile(
 _COOLDOWN_COMMANDS = frozenset({"/sign", "/guess", "/transfer"})
 # 参数不同代表不同操作，去重键必须带上参数，避免误拦。
 _ARG_SENSITIVE_COMMANDS = frozenset({"/bind", "/unbind", "/fl", "/help", "/me", "/pool"})
+# 固定抽奖可同时存在多个活动，过滤池必须按参与码区分，不能只按 /fl 拦截。
+_LIMIT_ARG_SCOPED_COMMANDS = frozenset({"/fl"})
+_LIMIT_COMMAND_ALIASES = {"/固定抽奖": "/fl"}
+_CASE_INSENSITIVE_ARG_COMMANDS = frozenset({"/fl"})
 # 抽奖、发红包、抢红包允许连点，完全跳过本地去重。
 _DEDUPE_SKIP_COMMANDS = frozenset({"/lottery", "/rp", "/grab"})
 
@@ -1118,26 +1122,42 @@ class OmniBotGateway(Star):
     ) -> tuple[str, dict[str, Any]] | None:
         if not self.limit_filter_enabled:
             return None
-        command = extract_command_key(getattr(event, "message_str", ""))
-        if not command:
+        scope = self._limit_filter_scope(getattr(event, "message_str", ""))
+        if not scope:
             return None
         platform = _as_str(event.get_platform_name()).strip().lower()
         store = self._get_limit_filter_store()
         record = store.find_block(
             platform=platform,
             user_id=user_id,
-            command=command,
+            command=scope,
         )
         if record is None:
             return None
         updated = store.increment_hit(
             platform=platform,
             user_id=user_id,
-            command=command,
+            command=scope,
         )
         if updated is not None:
             record = updated
-        return command, record
+        return scope, record
+
+    @staticmethod
+    def _limit_filter_scope(message: Any) -> str:
+        """返回过滤池作用域；/fl 附带参与码，避免不同活动互相误伤。"""
+        command, args = split_command(message)
+        command = _LIMIT_COMMAND_ALIASES.get(command, command)
+        if not command:
+            return ""
+        if command in _LIMIT_ARG_SCOPED_COMMANDS and args:
+            scoped_args = (
+                args.lower()
+                if command in _CASE_INSENSITIVE_ARG_COMMANDS
+                else args
+            )
+            return f"{command} {scoped_args}"
+        return command
 
     def _observe_limit_reply(
         self,
@@ -1147,8 +1167,8 @@ class OmniBotGateway(Star):
     ) -> None:
         if not self.limit_filter_enabled:
             return
-        command = extract_command_key(getattr(event, "message_str", ""))
-        if not command:
+        scope = self._limit_filter_scope(getattr(event, "message_str", ""))
+        if not scope:
             return
         platform = _as_str(event.get_platform_name()).strip().lower()
         user_id = (
@@ -1164,26 +1184,26 @@ class OmniBotGateway(Star):
                 platform=platform,
                 user_id=user_id,
                 nickname=self._sender_display_name(event),
-                command=command,
+                command=scope,
                 pattern=pattern,
                 reply=reply_text,
             )
             self.logger.info(
-                "过滤池已记录日限指令：user=%s command=%s rule=%s",
+                "过滤池已记录日限指令：user=%s scope=%s rule=%s",
                 user_id,
-                command,
+                scope,
                 pattern,
             )
             return
         if store.clear_user_command(
             platform=platform,
             user_id=user_id,
-            command=command,
+            command=scope,
         ):
             self.logger.info(
-                "过滤池已清除恢复正常的指令：user=%s command=%s",
+                "过滤池已清除恢复正常的指令：user=%s scope=%s",
                 user_id,
-                command,
+                scope,
             )
 
     # ------------------------------------------------------------------
@@ -2425,7 +2445,11 @@ class OmniBotGateway(Star):
         if command in _COOLDOWN_COMMANDS:
             scope = ""
         elif command in _ARG_SENSITIVE_COMMANDS:
-            scope = args
+            scope = (
+                args.lower()
+                if command in _CASE_INSENSITIVE_ARG_COMMANDS
+                else args
+            )
         else:
             return False
         platform = _as_str(event.get_platform_name()).strip().lower()

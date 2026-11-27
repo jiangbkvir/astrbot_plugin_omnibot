@@ -555,6 +555,97 @@ class LimitFilterGatewayTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(event.stopped)
         plugin._enqueue_forward.assert_called_once()
 
+    def test_fl_limit_scope_includes_participation_code(self) -> None:
+        self.assertEqual(
+            "/fl pc7pbx33",
+            OMNIBOT.OmniBotGateway._limit_filter_scope("/fl PC7PBX33"),
+        )
+        self.assertEqual(
+            "/fl pc7pbx33",
+            OMNIBOT.OmniBotGateway._limit_filter_scope(
+                "/固定抽奖 PC7PBX33"
+            ),
+        )
+        self.assertEqual(
+            "/fl",
+            OMNIBOT.OmniBotGateway._limit_filter_scope("/fl"),
+        )
+        self.assertEqual(
+            "/sign",
+            OMNIBOT.OmniBotGateway._limit_filter_scope("/sign"),
+        )
+
+    async def test_fl_block_is_scoped_per_campaign(self) -> None:
+        plugin = self.make_plugin()
+        plugin._limit_filter_store.record_hit(
+            platform="aiocqhttp",
+            user_id="10001",
+            nickname="张三",
+            command="/fl pc7pbx33",
+            pattern="你已在参与名单中",
+            reply="ℹ️ 你已在参与名单中，无需重复参与。",
+        )
+
+        blocked = plugin._limit_block_for_event(
+            FakeEvent(message="/fl PC7PBX33"),
+            "10001",
+        )
+        self.assertIsNotNone(blocked)
+        self.assertEqual("/fl pc7pbx33", blocked[0])
+
+        self.assertIsNone(
+            plugin._limit_block_for_event(
+                FakeEvent(message="/fl ZZZZZZZZ"),
+                "10001",
+            )
+        )
+
+    async def test_fl_success_clears_only_same_campaign(self) -> None:
+        plugin = self.make_plugin()
+        store = plugin._limit_filter_store
+        for code in ("pc7pbx33", "zzzzzzzz"):
+            store.record_hit(
+                platform="aiocqhttp",
+                user_id="10001",
+                nickname="张三",
+                command=f"/fl {code}",
+                pattern="你已在参与名单中",
+                reply="ℹ️ 你已在参与名单中，无需重复参与。",
+            )
+
+        plugin._observe_limit_reply(
+            FakeEvent(message="/fl PC7PBX33"),
+            {"user_id": "10001"},
+            "✅ 参与成功",
+        )
+
+        self.assertIsNone(
+            store.find_block(
+                platform="aiocqhttp",
+                user_id="10001",
+                command="/fl pc7pbx33",
+            )
+        )
+        self.assertIsNotNone(
+            store.find_block(
+                platform="aiocqhttp",
+                user_id="10001",
+                command="/fl zzzzzzzz",
+            )
+        )
+
+    async def test_fl_dedupe_treats_code_case_insensitively(self) -> None:
+        plugin = self.make_plugin()
+        first = FakeEvent(message="/fl PC7PBX33")
+        second = FakeEvent(message="/fl pc7pbx33")
+
+        self.assertFalse(
+            plugin._should_drop_duplicate(first, first.message_str)
+        )
+        self.assertTrue(
+            plugin._should_drop_duplicate(second, second.message_str)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
